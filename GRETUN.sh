@@ -47,7 +47,7 @@ set -euo pipefail
 # - HAProxy fix: preserve an existing global maxconn, use the known-working defaults,
 #   and stop changing system limits or restarting HAProxy simply by opening its menu.
 
-APP_VERSION="12.6.6"
+APP_VERSION="12.0.6"
 
 GRE_CONFIG_DIR="/etc/gre-tunnels"
 GRE_LEGACY_CONF_FILE="/etc/gre-tunnel.conf"
@@ -574,8 +574,7 @@ ensure_feature_dependencies() {
 # a complete regular-file copy instead; for normal file execution copy locally.
 install_manager_binary() {
   local source_path="${BASH_SOURCE[0]:-$0}"
-  local target_dir tmp candidate_version
-  if [ "${MANAGER_INSTALLED_THIS_SESSION:-0}" = 1 ] && [ -s "$INSTALL_BIN" ]; then return 0; fi
+  local target_dir tmp
   target_dir="$(dirname "$INSTALL_BIN")"
   tmp="${INSTALL_BIN}.tmp.$$"
 
@@ -585,9 +584,9 @@ install_manager_binary() {
   case "$source_path" in
     /dev/fd/*|/proc/*/fd/*)
       if command -v curl >/dev/null 2>&1; then
-        curl -fLsS --ipv4 --connect-timeout 10 --max-time 45 "$SELF_RAW_URL" -o "$tmp" || { rm -f "$tmp"; return 1; }
+        curl -fLsS --ipv4 "$SELF_RAW_URL" -o "$tmp" || { rm -f "$tmp"; return 1; }
       elif command -v wget >/dev/null 2>&1; then
-        wget -q --timeout=15 --tries=2 -O "$tmp" "$SELF_RAW_URL" || { rm -f "$tmp"; return 1; }
+        wget -qO "$tmp" "$SELF_RAW_URL" || { rm -f "$tmp"; return 1; }
       else
         return 1
       fi
@@ -599,17 +598,9 @@ install_manager_binary() {
   esac
 
   [ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
-  candidate_version="$(sed -n 's/^APP_VERSION="\([^"]*\)"/\1/p' "$tmp" | head -n1)"
-  if [ "$candidate_version" != "$APP_VERSION" ]; then
-    rm -f "$tmp"
-    err_msg "Manager version mismatch: running $APP_VERSION, downloaded ${candidate_version:-unknown}. Upload the matching GRETUN.sh, or run this downloaded file directly." >&2
-    return 1
-  fi
-  if [ -f "$INSTALL_BIN" ] && cmp -s "$tmp" "$INSTALL_BIN"; then rm -f "$tmp"; MANAGER_INSTALLED_THIS_SESSION=1; return 0; fi
   bash -n "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
   chmod 755 "$tmp" || { rm -f "$tmp"; return 1; }
-  mv -f "$tmp" "$INSTALL_BIN" || return 1
-  MANAGER_INSTALLED_THIS_SESSION=1
+  mv -f "$tmp" "$INSTALL_BIN"
 }
 
 # -----------------------------
@@ -947,7 +938,44 @@ restart_wg_dependents_for_transport() (
 )
 
 install_health_monitor() {
-  return 0 # Automatic monitoring and repair removed.
+  command -v systemctl >/dev/null 2>&1 || return 0
+  mkdir -p "$(dirname "$INSTALL_BIN")" "$HEALTH_STATE_DIR" 2>/dev/null || true
+  diagnostic_install_logrotate || true
+  if [ ! -s "$INSTALL_BIN" ]; then
+    install_manager_binary >/dev/null 2>&1 || return 1
+  fi
+
+  cat > "$HEALTH_SERVICE_UNIT" <<EOF_HEALTH_SERVICE
+[Unit]
+Description=GRE/GRE Plus/WireGuard dependency-aware health check
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $INSTALL_BIN --service health-check-all
+StandardOutput=append:$DIAG_SERVICE_LOG
+StandardError=append:$DIAG_SERVICE_LOG
+EOF_HEALTH_SERVICE
+
+  cat > "$HEALTH_TIMER_UNIT" <<'EOF_HEALTH_TIMER'
+[Unit]
+Description=Run GRE/GRE Plus/WireGuard health check periodically
+
+[Timer]
+OnBootSec=25s
+OnUnitActiveSec=20s
+AccuracySec=3s
+RandomizedDelaySec=2s
+Persistent=true
+Unit=gretun-health.service
+
+[Install]
+WantedBy=timers.target
+EOF_HEALTH_TIMER
+
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable --now gretun-health.timer >/dev/null 2>&1 || true
 }
 
 # GRE uses a persistent supervisor instead of a oneshot service. A oneshot unit
@@ -955,22 +983,85 @@ install_health_monitor() {
 # systemd from repairing it. The supervisor verifies both interface presence and
 # inner reachability, then recreates only this GRE and restarts dependent WG.
 gre_supervisor() {
-  gre_service_start "${1:-}"
+  local id="${1:-}" ifc target failures=0
+  validate_tunnel_id "$id" || return 1
+  trap 'exit 0' TERM INT HUP
+
+  while true; do
+    if maintenance_is_active; then
+      sleep "$GRE_SUPERVISOR_INTERVAL" & wait $! || true
+      continue
+    fi
+    if ! gre_load_config "$id"; then
+      echo "GRE supervisor: missing config for tunnel $id" >&2
+      diagnostic_event "ERROR" "gre-$id" "supervisor stopped: saved configuration is missing or invalid"
+      return 1
+    fi
+    ifc="$(gre_iface "$id")"
+    target="${REMOTE_GRE_IP:-$(gre_remote_inner_ip_for_role "$id" "${ROLE:-2}")}"
+    apply_tunnel_sysctls
+    ensure_public_endpoint_route "${REMOTE_PUBLIC_IP:-}" "${LOCAL_PUBLIC_IP:-}"
+
+    if ! tunnel_iface_is_up "$ifc"; then
+      if [ "$AUTO_REPAIR_MISSING_INTERFACE" -eq 1 ]; then
+        echo "GRE supervisor: $ifc is missing/down; recreating tunnel $id" >&2
+        diagnostic_event "ERROR" "gre-$id" "interface $ifc is missing/down; recreating tunnel"
+        diagnostic_capture "gre" "$id" "$ifc" "$(gre_service_name "$id")" "$target" "interface missing or down"
+        if gre_create_tunnel 0; then
+          diagnostic_event "RESTART" "gre-$id" "tunnel recreation succeeded after interface disappeared"
+          failures=0
+          restart_wg_dependents_for_transport gre "$id"
+        else
+          diagnostic_event "ERROR" "gre-$id" "tunnel recreation FAILED after interface disappeared"
+          sleep "$GRE_SUPERVISOR_INTERVAL"
+          continue
+        fi
+      else
+        diagnostic_event "ERROR" "gre-$id" "interface $ifc is missing/down; automatic repair is disabled"
+      fi
+    elif transport_has_recent_wg_handshake gre "$id" || quick_tunnel_ping "$ifc" "$target"; then
+      if [ "$failures" -gt 0 ]; then
+        diagnostic_event "RECOVERED" "gre-$id" "inner reachability recovered after $failures failed probe(s); tunnel was not recreated"
+      fi
+      failures=0
+    else
+      failures=$((failures + 1))
+      # Log the first few failures, then only once every ~5 minutes to avoid log spam.
+      if [ "$failures" -le "$GRE_SUPERVISOR_FAIL_LIMIT" ] || [ $((failures % 30)) -eq 0 ]; then
+        diagnostic_event "WARN" "gre-$id" "inner reachability probe failed ($failures), interface=$ifc target=$target; live tunnel left untouched"
+      fi
+      if [ "$AUTO_REPAIR_ON_PROBE_FAILURE" -eq 1 ] && [ "$failures" -ge "$GRE_SUPERVISOR_FAIL_LIMIT" ]; then
+        diagnostic_capture "gre" "$id" "$ifc" "$(gre_service_name "$id")" "$target" "$failures consecutive inner reachability failures"
+        if gre_create_tunnel 0; then
+          diagnostic_event "RESTART" "gre-$id" "tunnel recreation succeeded after $failures failed probes"
+          restart_wg_dependents_for_transport gre "$id"
+        else
+          diagnostic_event "ERROR" "gre-$id" "tunnel recreation FAILED after $failures failed probes"
+        fi
+        failures=0
+      elif [ "$failures" -eq "$GRE_SUPERVISOR_FAIL_LIMIT" ]; then
+        diagnostic_event "INFO" "gre-$id" "probe threshold reached, but auto-recreate-on-probe-failure is disabled"
+      fi
+    fi
+
+    sleep "$GRE_SUPERVISOR_INTERVAL" &
+    wait $! || true
+  done
 }
 
 gre_write_service_template() {
   cat > "$GRE_SERVICE_TEMPLATE" <<EOF_SERVICE
 [Unit]
-Description=Normal GRE Tunnel %i Boot Service
+Description=Normal GRE Tunnel %i Self-Healing Service
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
+Type=simple
 ExecStart=/bin/bash $INSTALL_BIN --service supervise-gre %i
-Restart=no
+Restart=on-failure
+RestartSec=2
 TimeoutStopSec=10
 LimitNOFILE=262144
 StandardOutput=append:$DIAG_SERVICE_LOG
@@ -982,11 +1073,176 @@ EOF_SERVICE
 }
 
 tunnel_health_check_all() {
-  return 0 # Automatic monitoring and repair removed.
+  # Do not fight a manual create/remove/reset operation. The flag self-expires
+  # after 15 minutes so an interrupted SSH session cannot disable healing forever.
+  maintenance_is_active && return 0
+  local lockdir="/run/gretun-health.lock"
+  mkdir "$lockdir" 2>/dev/null || return 0
+  trap 'rmdir /run/gretun-health.lock 2>/dev/null || true' EXIT
+  apply_tunnel_sysctls
+
+  local ids id ifc svc target count transport_ok
+
+  # GRE first: the persistent service handles inner-ping repair itself. Here we
+  # only revive a stopped service or a missing interface immediately.
+  ids="$(gre_collect_ids || true)"
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    svc="$(gre_service_name "$id")"
+    if systemctl is-enabled --quiet "$svc" 2>/dev/null; then
+      ifc="$(gre_iface "$id")"
+      if ! systemctl is-active --quiet "$svc" 2>/dev/null; then
+        restart_service_with_diagnostics "gre" "$id" "$ifc" "$svc" "" "supervisor service inactive during periodic health check" || true
+      elif ! tunnel_iface_is_up "$ifc"; then
+        # The active supervisor owns interface recovery. Do not restart it here and race its repair.
+        diagnostic_event "WARN" "gre-$id" "interface $ifc is missing/down; active supervisor will handle recovery"
+      fi
+    fi
+  done <<< "$ids"
+
+  # GRE Plus is independent of normal GRE and has its own interface/service.
+  ids="$(greplus_collect_ids || true)"
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    svc="$(greplus_service_name "$id")"
+    if systemctl is-enabled --quiet "$svc" 2>/dev/null; then
+      ifc="$(greplus_iface "$id")"
+      if ! systemctl is-active --quiet "$svc" 2>/dev/null; then
+        restart_service_with_diagnostics "greplus" "$id" "$ifc" "$svc" "" "supervisor service inactive during periodic health check" || true
+      elif ! tunnel_iface_is_up "$ifc"; then
+        # The active supervisor owns interface recovery. Do not restart it here and race its repair.
+        diagnostic_event "WARN" "greplus-$id" "interface $ifc is missing/down; active supervisor will handle recovery"
+      fi
+    fi
+  done <<< "$ids"
+
+  # WireGuard is checked last so its GRE/GRE Plus transport is repaired first.
+  ids="$(wg_collect_ids || true)"
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    wg_load_meta "$id" || continue
+    [ -n "${REMOTE_WG_PUBLIC_KEY:-}" ] || continue
+    svc="$(wg_service_name "$id")"
+    systemctl is-enabled --quiet "$svc" 2>/dev/null || continue
+    ifc="$(wg_iface_name "$id")"
+    target="${REMOTE_WG_IP:-}"
+    transport_ok=1
+    case "${WG_ENDPOINT_MODE:-public}" in
+      gre|greplus)
+        if ! tunnel_iface_is_up "${WG_TRANSPORT_IFACE:-}"; then transport_ok=0; fi
+        ;;
+    esac
+    if [ "$transport_ok" -ne 1 ]; then
+      diagnostic_event "WARN" "wireguard-$id" "health check skipped because transport interface ${WG_TRANSPORT_IFACE:-unknown} is down"
+      health_counter_reset wireguard "$id"
+      continue
+    fi
+    wg_apply_firewall_rules "$id" >/dev/null 2>&1 || true
+
+    if ! systemctl is-active --quiet "$svc" 2>/dev/null || ! tunnel_iface_is_up "$ifc"; then
+      restart_service_with_diagnostics "wireguard" "$id" "$ifc" "$svc" "$target" "service inactive or interface missing" || true
+      health_counter_reset wireguard "$id"
+    elif wg_iface_has_recent_handshake "$ifc" || quick_tunnel_ping "$ifc" "$target"; then
+      health_counter_reset wireguard "$id"
+    else
+      count="$(health_counter_fail wireguard "$id")"
+      if [ "$count" -le "$HEALTH_FAIL_LIMIT" ] || [ $((count % 15)) -eq 0 ]; then
+        diagnostic_event "WARN" "wireguard-$id" "handshake is stale and inner ping failed ($count), interface=$ifc target=$target; interface left untouched"
+      fi
+      if [ "$AUTO_REPAIR_ON_PROBE_FAILURE" -eq 1 ] && [ "$count" -ge "$HEALTH_FAIL_LIMIT" ]; then
+        restart_service_with_diagnostics "wireguard" "$id" "$ifc" "$svc" "$target" "$count stale-handshake/inner-ping failures" || true
+        health_counter_reset wireguard "$id"
+      elif [ "$count" -eq "$HEALTH_FAIL_LIMIT" ]; then
+        diagnostic_event "INFO" "wireguard-$id" "probe threshold reached, but auto-restart-on-probe-failure is disabled"
+      fi
+    fi
+  done <<< "$ids"
+
+  # HAProxy UDP companions are checked last. This is intentionally lightweight:
+  # when all four managed rules exist for every TCP row, nothing is changed.
+  # If firewall/NAT rules disappear, run the same rebuild+verify logic as menu option 8.
+  haproxy_udp_self_heal_check || true
 }
 
 bootstrap_runtime_repairs() {
-  return 0 # Automatic monitoring and repair removed.
+  command -v systemctl >/dev/null 2>&1 || return 0
+  local migrate=0 ids id svc ifc
+  mkdir -p "$(dirname "$INSTALL_BIN")" 2>/dev/null || true
+  install_manager_binary >/dev/null 2>&1 || true
+  # Detect an older supervisor template before overwriting it. This makes the
+  # v12.0.2 behavior take effect immediately with one controlled service restart,
+  # but avoids restarting healthy tunnels every time the manager menu is opened.
+  if [ ! -f "$GRE_SERVICE_TEMPLATE" ] ||
+     ! grep -q 'supervise-gre' "$GRE_SERVICE_TEMPLATE" 2>/dev/null ||
+     ! grep -q '^Restart=on-failure$' "$GRE_SERVICE_TEMPLATE" 2>/dev/null; then
+    migrate=1
+  fi
+  if [ -d "$GREPLUS_CONFIG_DIR" ] && {
+       [ ! -f "$GREPLUS_SERVICE_TEMPLATE" ] ||
+       ! grep -q 'supervise-greplus' "$GREPLUS_SERVICE_TEMPLATE" 2>/dev/null ||
+       ! grep -q '^Restart=on-failure$' "$GREPLUS_SERVICE_TEMPLATE" 2>/dev/null;
+     }; then
+    migrate=1
+  fi
+  gre_write_service_template
+  [ -d "$GREPLUS_CONFIG_DIR" ] && greplus_write_service_template >/dev/null 2>&1 || true
+  install_health_monitor
+  apply_tunnel_sysctls
+  systemctl daemon-reload >/dev/null 2>&1 || true
+
+  # v11 does not run removed tunnel engines. Stop legacy instances during
+  # migration; menu 8 offers explicit deletion of their files after confirmation.
+  ids="$(vira7_collect_ids || true)"
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    systemctl disable --now "$(vira7_service_name "$id")" >/dev/null 2>&1 || true
+    ip link delete "$(vira7_iface_name "$id")" >/dev/null 2>&1 || true
+  done <<< "$ids"
+  ids="$(viratcp_collect_ids || true)"
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    systemctl disable --now "$(viratcp_service_name "$id")" >/dev/null 2>&1 || true
+    ip link delete "$(viratcp_iface_name "$id")" >/dev/null 2>&1 || true
+  done <<< "$ids"
+  ids="$(aggregate_collect_ids || true)"
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    systemctl disable --now "$(aggregate_service_name "$id")" >/dev/null 2>&1 || true
+    ip link delete "$(aggregate_iface_name "$id")" >/dev/null 2>&1 || true
+  done <<< "$ids"
+  for ifc in $(ip -o link show 2>/dev/null | awk -F': ' '$2 ~ /^(vira7|viratcp|ga|gtagg)[0-9]+(@|$)/ {sub(/@.*/, "", $2); print $2}'); do
+    ip link delete "$ifc" >/dev/null 2>&1 || true
+  done
+
+  ids="$(gre_collect_ids || true)"
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    svc="$(gre_service_name "$id")"
+    ifc="$(gre_iface "$id")"
+    if systemctl is-enabled --quiet "$svc" 2>/dev/null; then
+      if [ "$migrate" -eq 1 ] || ! systemctl is-active --quiet "$svc" 2>/dev/null || ! tunnel_iface_is_up "$ifc"; then
+        restart_service_with_diagnostics "gre" "$id" "$ifc" "$svc" "" "startup repair: supervisor template migration, inactive service, or missing interface" || true
+      fi
+    fi
+  done <<< "$ids"
+
+  ids="$(greplus_collect_ids || true)"
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    svc="$(greplus_service_name "$id")"
+    ifc="$(greplus_iface "$id")"
+    if systemctl is-enabled --quiet "$svc" 2>/dev/null; then
+      if [ "$migrate" -eq 1 ] || ! systemctl is-active --quiet "$svc" 2>/dev/null || ! tunnel_iface_is_up "$ifc"; then
+        restart_service_with_diagnostics "greplus" "$id" "$ifc" "$svc" "" "startup repair: supervisor template migration, inactive service, or missing interface" || true
+      fi
+    fi
+  done <<< "$ids"
+
+  # Existing HAProxy users upgrading to v8.8.3 get the UDP repair timer
+  # automatically on the next manager launch; no need to enter the HAProxy menu.
+  if [ -f "$HAPROXY_CONFIG" ] && command -v haproxy >/dev/null 2>&1; then
+    haproxy_install_udp_service >/dev/null 2>&1 || true
+  fi
 }
 
 # -----------------------------
@@ -1235,9 +1491,8 @@ gre_create_tunnel() {
     return 1
   fi
 
-  if [ "$interactive" -eq 1 ]; then install_manager_binary || return 1; fi
   apply_tunnel_sysctls
-  ensure_public_endpoint_route "$REMOTE_PUBLIC_IP" "$LOCAL_PUBLIC_IP" || return 1
+  ensure_public_endpoint_route "$REMOTE_PUBLIC_IP" "$LOCAL_PUBLIC_IP"
   modprobe gre || true
   modprobe ip_gre || true
 
@@ -1293,12 +1548,9 @@ gre_create_tunnel() {
         echo "GRE persistence enabled for $(gre_service_name "$TUNNEL_ID")."
       else
         echo "Failed to enable GRE persistence. Tunnel is currently created, but it may not survive reboot." >&2
-        return 1
       fi
     fi
   fi
-  transparent_repair_routes "$TUN_IFACE" || return 1
-
 }
 
 gre_menu_config_tunnel() {
@@ -1308,7 +1560,6 @@ gre_menu_config_tunnel() {
   selected_role="$ROLE"
   echo
   prompt_tunnel_id "Enter GRE tunnel number before IP [1-254]: " || return
-  transparent_guard "$(gre_iface "$TUNNEL_ID")" || return 1
 
   existing_local_ip=""
   existing_remote_ip=""
@@ -1398,15 +1649,15 @@ gre_status_check() {
 
 gre_remove_one_tunnel() {
   local id="$1"
-  remove_transport_dependency_check gre "$id" || return 1
-  transparent_remove_interface "$(gre_iface "$id")" || return 1
   local ifc file
   ifc="$(gre_iface "$id")"
   file="$(gre_config_file "$id")"
 
   echo "Removing GRE tunnel $id ($ifc)..."
 
-  stop_tunnel_for_remove "$(gre_service_name "$id")" || return 1
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now "$(gre_service_name "$id")" 2>/dev/null || true
+  fi
 
   ip link set dev "$ifc" down 2>/dev/null || true
   if ip tunnel del "$ifc" 2>/dev/null; then
@@ -1417,7 +1668,6 @@ gre_remove_one_tunnel() {
     echo "- $ifc was not found or could not be removed automatically."
   fi
 
-  verify_interface_removed "$ifc" || return 1
   rm -f "$file"
   if [ "$id" = "1" ]; then
     rm -f "$GRE_LEGACY_CONF_FILE"
@@ -1672,9 +1922,8 @@ greplus_create_tunnel() {
   local_ipv4_is_assigned "$LOCAL_PUBLIC_IP" || { err_msg "Selected local IP is not assigned: $LOCAL_PUBLIC_IP"; return 1; }
   GREPLUS_MTU="$(greplus_detect_mtu "$REMOTE_PUBLIC_IP")"
   GREPLUS_TXQUEUELEN="${GREPLUS_TXQUEUELEN:-$GREPLUS_DEFAULT_TXQUEUELEN}"
-  if [ "$interactive" -eq 1 ]; then install_manager_binary || return 1; fi
   apply_tunnel_sysctls
-  ensure_public_endpoint_route "$REMOTE_PUBLIC_IP" "$LOCAL_PUBLIC_IP" || return 1
+  ensure_public_endpoint_route "$REMOTE_PUBLIC_IP" "$LOCAL_PUBLIC_IP"
   modprobe gre >/dev/null 2>&1 || true
   modprobe ip_gre >/dev/null 2>&1 || true
   ip link set "$ifc" down 2>/dev/null || true
@@ -1694,23 +1943,21 @@ greplus_create_tunnel() {
   echo "Local/remote inner IP: $LOCAL_GREPLUS_IP -> $REMOTE_GREPLUS_IP"
   echo "MTU / TX queue / qdisc: $GREPLUS_MTU / $GREPLUS_TXQUEUELEN / fq"
   echo "GRE key: $GREPLUS_TUN_KEY (separate namespace; this is not encryption)"
-  transparent_repair_routes "$ifc" || return 1
-
 }
 
 greplus_write_service_template() {
   cat > "$GREPLUS_SERVICE_TEMPLATE" <<EOF_GREPLUS_SERVICE
 [Unit]
-Description=GRE Plus Tunnel %i High-Capacity Boot Service
+Description=GRE Plus Tunnel %i High-Capacity Self-Healing Service
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
+Type=simple
 ExecStart=/bin/bash $INSTALL_BIN --service supervise-greplus %i
-Restart=no
+Restart=on-failure
+RestartSec=2
 TimeoutStopSec=10
 LimitNOFILE=262144
 StandardOutput=append:$DIAG_SERVICE_LOG
@@ -1733,8 +1980,66 @@ greplus_install_service() {
 }
 
 greplus_supervisor() {
-  greplus_load_config "${1:-}" || return 1
-  greplus_create_tunnel 0
+  local id="$1" ifc target failures=0
+  validate_tunnel_id "$id" || return 1
+  trap 'exit 0' TERM INT HUP
+  while true; do
+    if maintenance_is_active; then
+      sleep "$GRE_SUPERVISOR_INTERVAL" & wait $! || true
+      continue
+    fi
+    greplus_load_config "$id" || return 1
+    ifc="$(greplus_iface "$id")"; target="$REMOTE_GREPLUS_IP"
+    apply_tunnel_sysctls
+    ensure_public_endpoint_route "$REMOTE_PUBLIC_IP" "$LOCAL_PUBLIC_IP"
+    # UFW rules are persistent. Repair the runtime rules only if they went
+    # missing (for example after a firewall reload), not on every poll.
+    if ! command -v iptables >/dev/null 2>&1 ||
+       ! iptables -C INPUT -p gre -s "$REMOTE_PUBLIC_IP" -d "$LOCAL_PUBLIC_IP" -j ACCEPT 2>/dev/null ||
+       ! iptables -C FORWARD -i "$ifc" -j ACCEPT 2>/dev/null; then
+      greplus_apply_firewall "$id" >/dev/null 2>&1 || true
+    fi
+    if ! tunnel_iface_is_up "$ifc"; then
+      if [ "$AUTO_REPAIR_MISSING_INTERFACE" -eq 1 ]; then
+        diagnostic_event "ERROR" "greplus-$id" "interface $ifc is missing/down; recreating tunnel"
+        diagnostic_capture "greplus" "$id" "$ifc" "$(greplus_service_name "$id")" "$target" "interface missing or down"
+        if greplus_create_tunnel 0; then
+          diagnostic_event "RESTART" "greplus-$id" "tunnel recreation succeeded after interface disappeared"
+          failures=0
+          restart_wg_dependents_for_transport greplus "$id"
+        else
+          diagnostic_event "ERROR" "greplus-$id" "tunnel recreation FAILED after interface disappeared"
+        fi
+      else
+        diagnostic_event "ERROR" "greplus-$id" "interface $ifc is missing/down; automatic repair is disabled"
+      fi
+    elif transport_has_recent_wg_handshake greplus "$id" || quick_tunnel_ping "$ifc" "$target"; then
+      if [ "$failures" -gt 0 ]; then
+        diagnostic_event "RECOVERED" "greplus-$id" "inner ping recovered after $failures failed probe(s); tunnel was not recreated"
+      fi
+      failures=0
+    else
+      failures=$((failures + 1))
+      # ICMP can be dropped/throttled while GRE traffic itself is still healthy.
+      # Never destroy a live GRE Plus interface only because ping missed a few times.
+      if [ "$failures" -le "$GRE_SUPERVISOR_FAIL_LIMIT" ] || [ $((failures % 30)) -eq 0 ]; then
+        diagnostic_event "WARN" "greplus-$id" "inner ping failed ($failures), target=$target; live tunnel left untouched"
+      fi
+      if [ "$AUTO_REPAIR_ON_PROBE_FAILURE" -eq 1 ] && [ "$failures" -ge "$GRE_SUPERVISOR_FAIL_LIMIT" ]; then
+        diagnostic_capture "greplus" "$id" "$ifc" "$(greplus_service_name "$id")" "$target" "$failures consecutive ping failures"
+        if greplus_create_tunnel 0; then
+          diagnostic_event "RESTART" "greplus-$id" "tunnel recreation succeeded after $failures failed probes"
+          restart_wg_dependents_for_transport greplus "$id"
+        else
+          diagnostic_event "ERROR" "greplus-$id" "tunnel recreation FAILED after $failures failed probes"
+        fi
+        failures=0
+      elif [ "$failures" -eq "$GRE_SUPERVISOR_FAIL_LIMIT" ]; then
+        diagnostic_event "INFO" "greplus-$id" "probe threshold reached, but auto-recreate-on-probe-failure is disabled"
+      fi
+    fi
+    sleep "$GRE_SUPERVISOR_INTERVAL" & wait $! || true
+  done
 }
 
 greplus_menu_config_tunnel() {
@@ -1742,7 +2047,6 @@ greplus_menu_config_tunnel() {
   prompt_role || return
   local selected_role="$ROLE" existing_local="" existing_remote=""
   prompt_tunnel_id "Enter GRE Plus tunnel number [1-254]: " || return
-  transparent_guard "$(greplus_iface "$TUNNEL_ID")" || return 1
   if greplus_load_config "$TUNNEL_ID"; then
     existing_local="${LOCAL_PUBLIC_IP:-}"; existing_remote="${REMOTE_PUBLIC_IP:-}"
   fi
@@ -1770,14 +2074,11 @@ greplus_list_tunnels() {
 
 greplus_remove_one_tunnel() {
   local id="$1" ifc
-  remove_transport_dependency_check greplus "$id" || return 1
-  transparent_remove_interface "$(greplus_iface "$id")" || return 1
   ifc="$(greplus_iface "$id")"
-  stop_tunnel_for_remove "$(greplus_service_name "$id")" || return 1
+  systemctl disable --now "$(greplus_service_name "$id")" >/dev/null 2>&1 || true
   greplus_remove_firewall "$id" || true
   ip link set "$ifc" down 2>/dev/null || true
   ip tunnel del "$ifc" 2>/dev/null || ip link delete "$ifc" 2>/dev/null || true
-  verify_interface_removed "$ifc" || return 1
   rm -f "$(greplus_config_file "$id")"
   systemctl daemon-reload >/dev/null 2>&1 || true
   ok_msg "GRE Plus tunnel $id removed."
@@ -2081,7 +2382,6 @@ wg_list_tunnels() {
 }
 
 wg_write_config() {
-  transparent_guard "$(wg_iface_name "$1")" || return 1
   local id="$1" temporary
   local private_file conf allowed_ips private_key endpoint_ip endpoint_mode_note mtu_value endpoint_line=""
   private_file="$(wg_private_key_file "$id")"
@@ -2502,7 +2802,6 @@ wg_menu_config_tunnel() {
   selected_role="$ROLE"
   echo
   prompt_tunnel_id "Enter WireGuard tunnel number before IP [1-254]: " || return
-  transparent_guard "$(wg_iface_name "$TUNNEL_ID")" || return 1
 
   existing_local_ip=""
   existing_remote_ip=""
@@ -3041,7 +3340,6 @@ wg_remove_firewall_rules() {
 
 wg_remove_one_tunnel() {
   local id="$1"
-  transparent_remove_interface "$(wg_iface_name "$id")" || return 1
   local ifc conf meta private public endpoint_mode=""
   ifc="$(wg_iface_name "$id")"
   conf="$(wg_config_file "$id")"
@@ -3052,18 +3350,18 @@ wg_remove_one_tunnel() {
 
   echo "Removing WireGuard tunnel $id ($ifc)..."
 
-  stop_tunnel_for_remove "$(wg_service_name "$id")" || return 1
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now "$(wg_service_name "$id")" 2>/dev/null || true
+  fi
 
   # Safe cleanup only for this WireGuard tunnel. Do not touch the main route table.
   wg_safe_cleanup_runtime "$id" >/dev/null 2>&1 || true
-  verify_interface_removed "$ifc" || return 1
   wg_remove_firewall_rules "$id"
   if [ -f "$(wss_config_file "$id")" ]; then
     wss_remove_one "$id"
   fi
 
-  rm -f "/etc/systemd/system/wg-quick@$ifc.service.d/10-gretun-firewall.conf"
-  rmdir "/etc/systemd/system/wg-quick@$ifc.service.d" 2>/dev/null || true
+  rm -rf "/etc/systemd/system/wg-quick@$ifc.service.d"
   rm -f "$conf" "$meta" "$private" "$public"
   echo "- Config removed: $conf"
   echo "- Metadata removed: $meta"
@@ -3494,9 +3792,23 @@ remove_tun() {
   if is_main_menu_token "$selected"; then return_main_msg; return 99; fi
 
   if [ "$selected" = "88" ]; then
-    selected=""
-    for ((idx=1; idx<=${#INV_TYPE[@]}; idx++)); do selected+="$idx "; done
-    echo "All managed tunnels selected."
+    echo
+    echo -e "${C_RED}${C_BOLD}WARNING:${C_RESET} this will remove ALL managed GRE, GRE Plus, and WireGuard tunnels."
+    if ! confirm_yes "Are you sure?"; then
+      echo "Cancelled."
+      return
+    fi
+
+    local ids id
+    # Remove WireGuard first because it may depend on GRE or GRE Plus.
+    ids="$(wg_collect_ids || true)"
+    while IFS= read -r id; do [ -n "$id" ] && wg_remove_one_tunnel "$id"; done <<< "$ids"
+    ids="$(greplus_collect_ids || true)"
+    while IFS= read -r id; do [ -n "$id" ] && greplus_remove_one_tunnel "$id"; done <<< "$ids"
+    ids="$(gre_collect_ids || true)"
+    while IFS= read -r id; do [ -n "$id" ] && gre_remove_one_tunnel "$id"; done <<< "$ids"
+    ok_msg "All tunnels removed."
+    return
   fi
 
   normalized="$(printf '%s' "$selected" | tr ',' ' ')"
@@ -3514,7 +3826,6 @@ remove_tun() {
       err_msg "Tunnel row number out of range: $token"
       return
     fi
-    token="$((10#$token))"
     # de-duplicate while preserving user's order.
     if [[ "$seen" != *" $token "* ]]; then
       SELECTED_INDEXES+=("$token")
@@ -3549,7 +3860,6 @@ remove_tun() {
   fi
 
   # Remove in dependency-safe order: WireGuard before its GRE transport.
-  local remove_failed=0
   for phase in wireguard greplus gre; do
     for idx in "${SELECTED_INDEXES[@]}"; do
       i=$((idx - 1))
@@ -3557,17 +3867,13 @@ remove_tun() {
         echo
         echo -e "${C_CYAN}Removing row $idx: ${INV_TYPE[$i]} ${INV_ID[$i]} (${INV_IFACE[$i]})${C_RESET}"
         if ! remove_inventory_item "$idx"; then
-          remove_failed=$((remove_failed + 1))
           warn_msg "Could not fully remove row $idx (${INV_TYPE[$i]} ${INV_ID[$i]}). Continue with the next selected tunnel."
         fi
       fi
     done
   done
 
-  if [ "$remove_failed" -gt 0 ]; then
-    err_msg "Removal incomplete: $remove_failed tunnel(s) failed. Saved configs were retained where possible."; return 1
-  fi
-  # Remaining tunnels are not automatically repaired.
+  heal_remaining_tunnels_after_remove || true
   ok_msg "Selected tunnel removal finished."
 }
 
@@ -3936,7 +4242,6 @@ test_tunnels_menu() {
 
 
 reset_all_tunnels() {
-  transparent_reset_check || return 1
   show_header "Reset All Tunnels"
   echo "This will restart/recreate all saved normal GRE, GRE Plus, and WireGuard tunnels from their saved configs."
   echo "It will also re-enable their systemd services for boot."
@@ -3946,8 +4251,6 @@ reset_all_tunnels() {
     return
   fi
 
-  reset_saved_configs_check || return 1
-  install_manager_binary || return 1
   diagnostic_event "MANUAL" "manager" "manual reset-all started by operator"
 
   echo
@@ -3991,8 +4294,6 @@ reset_all_tunnels() {
       else
         failed=$((failed + 1)); echo "[WARN] GRE tunnel $id reset failed"
       fi
-    else
-      failed=$((failed + 1)); echo "[WARN] GRE tunnel $id config could not be loaded"
     fi
   done <<< "$ids"
 
@@ -4007,8 +4308,6 @@ reset_all_tunnels() {
       else
         failed=$((failed + 1)); echo "[WARN] GRE Plus tunnel $id reset failed"
       fi
-    else
-      failed=$((failed + 1)); echo "[WARN] GRE Plus tunnel $id config could not be loaded"
     fi
   done <<< "$ids"
 
@@ -4017,14 +4316,11 @@ reset_all_tunnels() {
   ids="$(wg_collect_ids || true)"
   while IFS= read -r id; do
     [ -n "$id" ] || continue
-    if ! wg_load_meta "$id"; then
-      failed=$((failed + 1)); echo "[WARN] WireGuard tunnel $id metadata could not be loaded"; continue
-    fi
-    if [ -z "${REMOTE_WG_PUBLIC_KEY:-}" ]; then
+    if wg_load_meta "$id" && [ -z "${REMOTE_WG_PUBLIC_KEY:-}" ]; then
       echo "[SKIP] WireGuard tunnel $id is pending peer key"
       continue
     fi
-    if wg_reset_saved_tunnel "$id"; then
+    if wg_restart_one_tunnel "$id"; then
       echo "[OK] WireGuard tunnel $id reset"
     else
       failed=$((failed + 1)); echo "[WARN] WireGuard tunnel $id reset failed"
@@ -4032,9 +4328,6 @@ reset_all_tunnels() {
   done <<< "$ids"
 
   echo
-  if ! transparent_reset_restore; then
-    failed=$((failed + 1)); err_msg "Transparent route restore failed; inspect the error above."
-  fi
   if [ "$failed" -gt 0 ]; then err_msg "Reset completed with $failed tunnel failure(s)."; return 1; fi
   echo "[OK] Reset all finished."
   diagnostic_event "MANUAL" "manager" "manual reset-all finished"
@@ -4633,19 +4926,20 @@ haproxy_sync_udp_rules() {
   }
 
   enable_ip_forward
+  haproxy_udp_flush_managed_rules
 
-  local entries port target tport proto existing_port count=0 skipped=0
+  local entries port target tport proto count=0 skipped=0
   entries="$(haproxy_export_entries || true)"
-  # Remove companions only for ports no longer configured in TCP mode.
-  while read -r existing_port; do
-    [[ "$existing_port" =~ ^[0-9]+$ ]] || continue
-    if ! awk -v p="$existing_port" '$1==p && $4=="tcp" {found=1} END{exit found?0:1}' <<< "$entries"; then
-      haproxy_udp_delete_commented_rules nat PREROUTING "gretun-hap-udp-pre-${existing_port} */"
-      haproxy_udp_delete_commented_rules nat POSTROUTING "gretun-hap-udp-post-${existing_port} */"
-      haproxy_udp_delete_commented_rules filter FORWARD "gretun-hap-udp-out-${existing_port} */"
-      haproxy_udp_delete_commented_rules filter FORWARD "gretun-hap-udp-back-${existing_port} */"
+  [ -n "$entries" ] || { info_msg "Managed HAProxy UDP rules: none"; return 0; }
+
+  # First remove an exact un-commented manual companion, if one exists for the
+  # current row/target. This lets v8.8.1 take ownership without duplicates.
+  while read -r port target tport proto; do
+    [ -n "${port:-}" ] || continue
+    if haproxy_udp_resolve_path "$target"; then
+      haproxy_udp_remove_equivalent_rules "$port" "$target" "$tport" "$HAP_UDP_IFACE" "$HAP_UDP_LOCAL_IP"
     fi
-  done < <(iptables-save -t nat 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="--comment") {v=$(i+1); gsub(/"/,"",v); if(v ~ /^gretun-hap-udp-pre-[0-9]+$/) {sub(/^gretun-hap-udp-pre-/,"",v); print v}}}' | sort -nu)
+  done <<< "$entries"
 
   # Then create companions only for TCP rows. HTTP rows therefore have no UDP
   # rule; toggling TCP -> HTTP removes UDP automatically on this same sync.
@@ -4660,14 +4954,8 @@ haproxy_sync_udp_rules() {
       continue
     fi
 
-    if haproxy_udp_rule_set_present "$port" "$target" "$tport"; then count=$((count + 1)); continue; fi
-    haproxy_udp_delete_commented_rules nat PREROUTING "gretun-hap-udp-pre-${port} */"
-    haproxy_udp_delete_commented_rules nat POSTROUTING "gretun-hap-udp-post-${port} */"
-    haproxy_udp_delete_commented_rules filter FORWARD "gretun-hap-udp-out-${port} */"
-    haproxy_udp_delete_commented_rules filter FORWARD "gretun-hap-udp-back-${port} */"
-    haproxy_udp_remove_equivalent_rules "$port" "$target" "$tport" "$HAP_UDP_IFACE" "$HAP_UDP_LOCAL_IP"
-    haproxy_udp_add_rule "$port" "$target" "$tport" "$HAP_UDP_IFACE" "$HAP_UDP_LOCAL_IP" || { skipped=$((skipped + 1)); continue; }
-    if haproxy_udp_rule_set_present "$port" "$target" "$tport"; then count=$((count + 1)); else skipped=$((skipped + 1)); fi
+    haproxy_udp_add_rule "$port" "$target" "$tport" "$HAP_UDP_IFACE" "$HAP_UDP_LOCAL_IP"
+    count=$((count + 1))
   done <<< "$entries"
 
   if [ "$count" -gt 0 ]; then
@@ -4675,8 +4963,7 @@ haproxy_sync_udp_rules() {
   else
     info_msg "Managed HAProxy UDP rules: none (no TCP forwards)."
   fi
-  if [ "$skipped" -gt 0 ]; then warn_msg "$skipped UDP forward(s) failed; existing unresolved rules were retained."; return 1; fi
-  return 0
+  [ "$skipped" -eq 0 ] || warn_msg "$skipped UDP forward(s) were skipped because their route could not be resolved."
 }
 
 haproxy_install_udp_service() {
@@ -4700,8 +4987,41 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOF_UDP_SERVICE
 
+  # v8.8.3: non-interactive equivalent of HAProxy menu option 8.
+  # It uses the existing haproxy_repair_udp() function, so no HAProxy rows,
+  # target IPs, tunnel definitions, or unrelated firewall rules are modified.
+  cat > "$HAPROXY_UDP_REPAIR_SERVICE_UNIT" <<EOF_UDP_REPAIR_SERVICE
+[Unit]
+Description=GRE-TUN HAProxy UDP automatic repair (same as menu option 8)
+After=network-online.target haproxy.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $INSTALL_BIN --service haproxy-udp-repair
+TimeoutStartSec=90
+EOF_UDP_REPAIR_SERVICE
+
+  # Force one full repair every hour. The 20-second health monitor below also
+  # repairs immediately when it detects that one of our managed rules vanished.
+  cat > "$HAPROXY_UDP_REPAIR_TIMER_UNIT" <<EOF_UDP_REPAIR_TIMER
+[Unit]
+Description=Run GRE-TUN HAProxy UDP repair hourly
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1h
+AccuracySec=20s
+Persistent=true
+Unit=$HAPROXY_UDP_REPAIR_SERVICE_NAME
+
+[Install]
+WantedBy=timers.target
+EOF_UDP_REPAIR_TIMER
+
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl enable "$HAPROXY_UDP_SERVICE_NAME" >/dev/null 2>&1 || true
+  systemctl enable --now "$HAPROXY_UDP_REPAIR_TIMER_NAME" >/dev/null 2>&1 || true
 }
 
 haproxy_list_forwards() {
@@ -4735,12 +5055,7 @@ haproxy_open_firewall_tcp() {
 }
 
 haproxy_validate_and_restart() {
-  local tmp="$1" backup="" module
-  if compgen -G '/etc/gretun-transparent/profile-*.json' >/dev/null; then
-    module="$(transparent_module_path)" || return 1
-    if python3 "$module" sync-config "$tmp"; then rm -f "$tmp"; return 0; fi
-    rm -f "$tmp"; return 1
-  fi
+  local tmp="$1" backup=""
   # Validate quietly first so HAProxy NOTICE/WARNING lines do not confuse the menu output.
   # If validation fails, run it again without -q to print the real error.
   if ! haproxy -c -q -f "$tmp" >/dev/null 2>&1; then
@@ -4761,14 +5076,14 @@ haproxy_validate_and_restart() {
   mv -f "$tmp" "$HAPROXY_CONFIG"
   haproxy_cleanup_legacy_limits
   systemctl enable haproxy >/dev/null 2>&1 || true
-  if systemctl reload haproxy; then
-    ok_msg "HAProxy reloaded successfully."
+  if systemctl restart haproxy; then
+    ok_msg "HAProxy restarted successfully."
     return 0
   fi
-  err_msg "HAProxy reload failed. Check: journalctl -u haproxy -n 50 --no-pager"
+  err_msg "HAProxy restart failed. Check: journalctl -u haproxy -n 50 --no-pager"
   if [ -n "$backup" ]; then
     cp -p "$backup" "$HAPROXY_CONFIG"
-    if systemctl reload haproxy; then
+    if systemctl restart haproxy; then
       warn_msg "Previous HAProxy config restored and service started."
     else
       err_msg "Previous config restored, but HAProxy still did not start. Check the journal."
@@ -4828,7 +5143,7 @@ EOF_BLOCK
 
   if haproxy_validate_and_restart "$tmp"; then
     haproxy_install_udp_service
-    haproxy_sync_udp_rules || { err_msg "TCP config saved, but UDP synchronization failed."; return 1; }
+    haproxy_sync_udp_rules
     return 0
   fi
   return 1
@@ -4863,13 +5178,11 @@ haproxy_ensure_ready() {
     fi
   fi
   haproxy_install_udp_service
-  # Opening the menu must not flush or rewrite live forwarding rules.
+  haproxy_sync_udp_rules >/dev/null 2>&1 || true
 }
 
 haproxy_add_port() {
-  local raw_ports tmp port tp_choice module
-  local GRETUN_TP_OFF_PORTS=""
-  export GRETUN_TP_OFF_PORTS
+  local raw_ports tmp port
   echo "00) Back to main menu"
   echo "Examples: 2044   |   2086 443 2052   |   2086,443,2052"
   read -rp "Enter local port(s) to add/update (comma or space separated): " raw_ports
@@ -4881,17 +5194,6 @@ haproxy_add_port() {
   echo
   haproxy_prompt_protocol || return $?
 
-  while true; do
-    read -rp "Transparent client IP: 1) ON  2) OFF [2] (00=back): " tp_choice
-    tp_choice="${tp_choice:-2}"
-    case "$tp_choice" in 1|2) break ;; 00) return 99 ;; *) err_msg "Choose 1 or 2." ;; esac
-  done
-  if [ "$tp_choice" = 1 ]; then
-    HAP_SELECTED_PROTO=tcp
-    info_msg "Transparent uses TCP mode; UDP keeps normal NAT forwarding. Prepare the selected port on Outside first."
-  else
-    GRETUN_TP_OFF_PORTS="${HAP_PORTS[*]}"
-  fi
   tmp="$(haproxy_entries_tmp)"
   for port in "${HAP_PORTS[@]}"; do
     if awk -v p="$port" '$1==p{found=1} END{exit found?0:1}' "$tmp"; then
@@ -4902,18 +5204,8 @@ haproxy_add_port() {
     mv -f "$tmp.new" "$tmp"
   done
 
-  haproxy_write_entries_file "$tmp" || { rm -f "$tmp"; return 1; }
+  haproxy_write_entries_file "$tmp"
   rm -f "$tmp"
-  if [ "$tp_choice" = 1 ]; then
-    ensure_feature_dependencies "transparent-forward" "python3:python3" "conntrack:conntrack" || return 1
-    module="$(transparent_module_path)" || return 1
-    local selected_csv
-    selected_csv="$(IFS=,; echo "${HAP_PORTS[*]}")"
-    if ! python3 "$module" enable-ports "$selected_csv"; then
-      warn_msg "Normal forwarding was saved, but some Transparent ports failed. See the errors above; use HAProxy option 9 to retry."
-      return 1
-    fi
-  fi
   ok_msg "Applied ${#HAP_PORTS[@]} port(s) -> $HAP_TARGET_IP using $HAP_SELECTED_PROTO."
   if [ "$HAP_SELECTED_PROTO" = "tcp" ]; then
     info_msg "UDP companion forwarding was also synchronized automatically for these TCP port(s)."
@@ -4928,7 +5220,7 @@ haproxy_change_all_ips() {
   haproxy_prompt_target_ip "Select new target for ALL ports (number or IPv4)" || { local rc=$?; rm -f "$tmp"; return "$rc"; }
   awk -v ip="$HAP_TARGET_IP" '{proto=$4; if(proto=="") proto="http"; print $1, ip, $3, proto}' "$tmp" > "$tmp.new"
   mv -f "$tmp.new" "$tmp"
-  haproxy_write_entries_file "$tmp" || { rm -f "$tmp"; return 1; }
+  haproxy_write_entries_file "$tmp"
   rm -f "$tmp"
 }
 
@@ -4947,7 +5239,7 @@ haproxy_delete_port() {
   after="$(wc -l < "$tmp.new" | tr -d ' ')"
   if [ "$before" = "$after" ]; then warn_msg "Port $port was not found."; rm -f "$tmp" "$tmp.new"; return 0; fi
   mv -f "$tmp.new" "$tmp"
-  haproxy_write_entries_file "$tmp" || { rm -f "$tmp"; return 1; }
+  haproxy_write_entries_file "$tmp"
   rm -f "$tmp"
   ok_msg "Port $port removed. Any managed UDP companion rule for it was removed too."
 }
@@ -4974,7 +5266,7 @@ haproxy_change_one_ip() {
 
   awk -v p="$port" -v ip="$HAP_TARGET_IP" '{proto=$4; if(proto=="") proto="http"; if ($1==p) print $1, ip, $3, proto; else print $1, $2, $3, proto}' "$tmp" > "$tmp.new"
   mv -f "$tmp.new" "$tmp"
-  haproxy_write_entries_file "$tmp" || { rm -f "$tmp"; return 1; }
+  haproxy_write_entries_file "$tmp"
   rm -f "$tmp"
 }
 
@@ -5015,7 +5307,7 @@ haproxy_change_protocol() {
   if [ "$selected" = "0" ]; then
     awk '{proto=$4; if(proto=="") proto="http"; if(proto=="tcp") proto="http"; else proto="tcp"; print $1, $2, $3, proto}' "$tmp" > "$tmp.new"
     mv -f "$tmp.new" "$tmp"
-    haproxy_write_entries_file "$tmp" || { rm -f "$tmp"; return 1; }
+    haproxy_write_entries_file "$tmp"
     rm -f "$tmp"
     ok_msg "Protocol toggled for all HAProxy ports; UDP companions were synchronized automatically."
     return 0
@@ -5036,7 +5328,7 @@ haproxy_change_protocol() {
 
   awk -v n="$selected" -v newp="$new_proto" '{proto=$4; if(proto=="") proto="http"; if(NR==n) proto=newp; print $1, $2, $3, proto}' "$tmp" > "$tmp.new"
   mv -f "$tmp.new" "$tmp"
-  haproxy_write_entries_file "$tmp" || { rm -f "$tmp"; return 1; }
+  haproxy_write_entries_file "$tmp"
   rm -f "$tmp"
 
   if [ "$new_proto" = "tcp" ]; then
@@ -5057,7 +5349,7 @@ haproxy_optimize_websocket_nolog() {
   count="$(wc -l < "$tmp" | tr -d ' ')"
   info_msg "Rewriting $count HAProxy forward(s) with silent WebSocket-safe mode..."
   echo "This keeps the current protocol/IP/port unchanged; it disables HAProxy access logs and applies longer tunnel timeout + TCP keepalive."
-  haproxy_write_entries_file "$tmp" || { rm -f "$tmp"; return 1; }
+  haproxy_write_entries_file "$tmp"
   rm -f "$tmp"
   ok_msg "HAProxy silent WebSocket optimization applied. Existing TCP rows keep automatic UDP companions; HTTP rows stay UDP-off."
 }
@@ -5089,13 +5381,35 @@ haproxy_udp_rules_healthy() {
 # UDP rules are healthy; when any managed rule is missing it runs option-8
 # repair immediately. A lock prevents overlap with the hourly forced repair.
 haproxy_udp_self_heal_check() {
-  return 0 # Automatic monitoring and repair removed.
+  command -v haproxy >/dev/null 2>&1 || return 0
+  command -v iptables >/dev/null 2>&1 || return 0
+  [ -f "$HAPROXY_CONFIG" ] || return 0
+
+  if haproxy_udp_rules_healthy; then
+    return 0
+  fi
+
+  local lockdir="/run/gretun-haproxy-udp-repair.lock"
+  mkdir "$lockdir" 2>/dev/null || return 0
+  info_msg "HAProxy UDP self-heal detected missing/stale managed rules; running automatic repair..."
+  local rc=0
+  haproxy_repair_udp || rc=$?
+  rmdir "$lockdir" 2>/dev/null || true
+  return "$rc"
 }
 
 # Non-interactive hourly service wrapper. This intentionally force-runs the
 # exact same repair as menu option 8 even if the rules still look present.
 haproxy_periodic_udp_repair() {
-  return 0 # Automatic monitoring and repair removed.
+  command -v haproxy >/dev/null 2>&1 || return 0
+  [ -f "$HAPROXY_CONFIG" ] || return 0
+
+  local lockdir="/run/gretun-haproxy-udp-repair.lock"
+  mkdir "$lockdir" 2>/dev/null || return 0
+  local rc=0
+  haproxy_repair_udp || rc=$?
+  rmdir "$lockdir" 2>/dev/null || true
+  return "$rc"
 }
 
 # Rebuild UDP companions for every existing HAProxy TCP row without touching
@@ -5206,10 +5520,9 @@ haproxy_menu() {
     echo -e "  ${C_MAGENTA}6)${C_RESET} change protocol http/tcp ${C_DIM}(UDP auto-sync)${C_RESET}"
     echo -e "  ${C_CYAN}7)${C_RESET} optimize WebSocket / silent HAProxy no access-log"
     echo -e "  ${C_GREEN}8)${C_RESET} repair UDP for all TCP ports ${C_DIM}(detect + rebuild + verify)${C_RESET}"
-    echo -e "  ${C_CYAN}9)${C_RESET} transparent client IP ${C_DIM}(ON / OFF)${C_RESET}"
     echo -e "  ${C_DIM}00) Back to main menu${C_RESET}"
     echo
-    read -rp "Choose HAProxy option [1-9/00]: " HAP_CHOICE
+    read -rp "Choose HAProxy option [1-8/00]: " HAP_CHOICE
     case "$HAP_CHOICE" in
       1) haproxy_run_action haproxy_list_forwards || return 0 ;;
       2) haproxy_run_action haproxy_add_port || return 0 ;;
@@ -5219,7 +5532,6 @@ haproxy_menu() {
       6) haproxy_run_action haproxy_change_protocol || return 0 ;;
       7) haproxy_run_action haproxy_optimize_websocket_nolog || return 0 ;;
       8) haproxy_run_action haproxy_repair_udp || return 0 ;;
-      9) transparent_menu || true ;;
       00) return_main_msg; return 0 ;;
       *) err_msg "Invalid option"; sleep 1 ;;
     esac
@@ -5356,151 +5668,6 @@ performance_menu() {
   done
 }
 
-stop_tunnel_for_remove() {
-  local svc="$1"
-  if command -v systemctl >/dev/null 2>&1; then
-    if ! systemctl disable --now "$svc"; then
-      if systemctl is-active --quiet "$svc"; then
-        err_msg "Service $svc is still active; its tunnel config was retained."; return 1
-      fi
-    fi
-  fi
-}
-
-verify_interface_removed() {
-  if ip link show dev "$1" >/dev/null 2>&1; then
-    err_msg "Interface $1 still exists; its saved config was retained."; return 1
-  fi
-}
-
-remove_transport_dependency_check() {
-  local kind="$1" id="$2" wg_id
-  while IFS= read -r wg_id; do
-    [ -n "$wg_id" ] || continue
-    if wg_uses_transport_tunnel "$wg_id" "$kind" "$id"; then
-      err_msg "Cannot remove $kind $id: WireGuard $wg_id still depends on it. Remove its row first or select both rows."; return 1
-    fi
-  done < <(wg_collect_ids)
-}
-
-transparent_remove_interface() {
-  local module iface="$1"
-  compgen -G '/etc/gretun-transparent/profile-*.json' >/dev/null || return 0
-  module="$(transparent_module_path)" || return 1
-  python3 "$module" remove-interface "$iface"
-}
-
-wg_reset_saved_tunnel() {
-  local id="$1" ifc svc conf
-  ifc="$(wg_iface_name "$id")"; svc="$(wg_service_name "$id")"; conf="$(wg_config_file "$id")"
-  [ -s "$conf" ] || { err_msg "Missing saved WireGuard config: $conf"; return 1; }
-  wg_ensure_tools || return 1
-  wg_ensure_transport_ready "$id" || return 1
-  wg_apply_firewall_rules "$id" || return 1
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl enable "$svc" || return 1
-    systemctl restart "$svc" || { wg_print_service_failure "$id"; return 1; }
-  else
-    wg-quick up "$ifc" || return 1
-  fi
-  transparent_repair_routes "$ifc" || return 1
-  ip link show dev "$ifc" >/dev/null 2>&1
-}
-
-transparent_reset_check() {
-  local module
-  compgen -G '/etc/gretun-transparent/profile-*.json' >/dev/null || return 0
-  module="$(transparent_module_path)" || return 1
-  python3 "$module" reset-check
-}
-
-transparent_reset_restore() {
-  local module
-  compgen -G '/etc/gretun-transparent/profile-*.json' >/dev/null || return 0
-  module="$(transparent_module_path)" || return 1
-  python3 "$module" restore
-}
-
-reset_saved_configs_check() (
-  local id
-  while IFS= read -r id; do
-    [ -n "$id" ] || continue
-    gre_load_config "$id" || { err_msg "Cannot load GRE config $id; nothing stopped."; return 1; }
-  done < <(gre_collect_ids)
-  while IFS= read -r id; do
-    [ -n "$id" ] || continue
-    greplus_load_config "$id" || { err_msg "Cannot load GRE Plus config $id; nothing stopped."; return 1; }
-  done < <(greplus_collect_ids)
-  while IFS= read -r id; do
-    [ -n "$id" ] || continue
-    wg_load_meta "$id" || { err_msg "Cannot load WireGuard metadata $id; nothing stopped."; return 1; }
-    if [ -n "${REMOTE_WG_PUBLIC_KEY:-}" ] && [ ! -s "$(wg_config_file "$id")" ]; then
-      err_msg "Missing saved WireGuard config $id; nothing stopped."; return 1
-    fi
-  done < <(wg_collect_ids)
-)
-
-TRANSPARENT_SHA256="c0231a56e9c76389c041cf3896096b984de90dfe6b79531ff71f1910727d9c53"
-# Embedded fallback keeps one-file curl installs in sync with their helper.
-transparent_embedded_to_file() {
-  python3 -c "import base64,gzip,pathlib,sys; pathlib.Path(sys.argv[1]).write_bytes(gzip.decompress(base64.b64decode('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')))" "$1"
-}
-
-transparent_install_module() {
-  local target=/usr/local/lib/gretun/transparent_forward.py candidate tmp
-  if [ -f "$target" ] && [ "$(sha256sum "$target" | awk '{print $1}')" = "$TRANSPARENT_SHA256" ]; then
-    printf '%s' "$target"; return 0
-  fi
-  mkdir -p /usr/local/lib/gretun || return 1
-  tmp="$(mktemp /usr/local/lib/gretun/.transparent.XXXXXXXX)" || return 1
-  candidate="$(dirname -- "${BASH_SOURCE[0]}")/transparent_forward.py"
-  if [ -f "$candidate" ] && [ "$(sha256sum "$candidate" | awk '{print $1}')" = "$TRANSPARENT_SHA256" ]; then
-    cp -- "$candidate" "$tmp" || { rm -f "$tmp"; return 1; }
-  elif transparent_embedded_to_file "$tmp"; then
-    :
-  elif command -v curl >/dev/null 2>&1; then
-    curl -fLsS --ipv4 --connect-timeout 10 --max-time 45 "${SELF_RAW_URL%/*}/transparent_forward.py" -o "$tmp" || { rm -f "$tmp"; return 1; }
-  elif command -v wget >/dev/null 2>&1; then
-    wget -q --timeout=15 --tries=2 -O "$tmp" "${SELF_RAW_URL%/*}/transparent_forward.py" || { rm -f "$tmp"; return 1; }
-  else
-    rm -f "$tmp"; err_msg "curl or wget is required to install transparent forwarding." >&2; return 1
-  fi
-  if [ "$(sha256sum "$tmp" | awk '{print $1}')" != "$TRANSPARENT_SHA256" ]; then
-    rm -f "$tmp"; err_msg "Helper checksum mismatch. Upload matching GRETUN.sh and transparent_forward.py from the same release." >&2; return 1
-  fi
-  python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$tmp" || { rm -f "$tmp"; return 1; }
-  chmod 755 "$tmp" && mv -f -- "$tmp" "$target" || { rm -f "$tmp"; return 1; }
-  printf '%s' "$target"
-}
-
-transparent_module_path() {
-  # Never return an arbitrary old adjacent or installed helper.
-  transparent_install_module
-}
-
-transparent_guard() {
-  local scope="${1:-all}" module
-  compgen -G '/etc/gretun-transparent/profile-*.json' >/dev/null || return 0
-  module="$(transparent_module_path)" || return 1
-  python3 "$module" guard "$scope"
-}
-
-transparent_repair_routes() {
-  local iface="$1" module
-  compgen -G '/etc/gretun-transparent/profile-*.json' >/dev/null || return 0
-  module="$(transparent_module_path)" || return 1
-  python3 "$module" restore "$iface"
-}
-
-transparent_menu() {
-  local module
-  ensure_feature_dependencies "transparent-forward" "python3:python3" "ip:iproute2" "ss:iproute2" "iptables:iptables" "iptables-save:iptables" "conntrack:conntrack" "sha256sum:coreutils" || return 1
-  module="$(transparent_install_module)" || return 1
-  install_manager_binary || return 1
-  python3 "$module" auto
-}
-
-
 show_menu() {
   show_header "GRE + GRE Plus + WireGuard Management v${APP_VERSION}"
   echo -e "${C_BOLD}${C_WHITE}Main Menu${C_RESET}"
@@ -5531,30 +5698,7 @@ show_menu() {
   esac
 }
 
-disable_legacy_automation() {
-  command -v systemctl >/dev/null 2>&1 || return 0
-  local unit
-  for unit in gretun-health.timer gretun-health.service gretun-haproxy-udp-repair.timer gretun-haproxy-udp-repair.service; do
-    systemctl disable --now "$unit" >/dev/null 2>&1 || true
-    rm -f "/etc/systemd/system/$unit"
-  done
-  # Stop old polling processes without deleting live interfaces. New boot units
-  # create tunnels once; they never poll, repair, or restart them in the background.
-  if grep -q '^Type=simple$' "$GRE_SERVICE_TEMPLATE" 2>/dev/null; then
-    systemctl stop 'gre-tunnel@*.service' >/dev/null 2>&1 || true
-    gre_write_service_template || return 1
-  fi
-  if grep -q '^Type=simple$' "$GREPLUS_SERVICE_TEMPLATE" 2>/dev/null; then
-    systemctl stop 'greplus-tunnel@*.service' >/dev/null 2>&1 || true
-    greplus_write_service_template || return 1
-  fi
-  systemctl daemon-reload || return 1
-}
-
 ### Script entry
-if [[ "${1:-}" == "--version" ]]; then printf "%s\n" "$APP_VERSION"; exit 0; fi
-if [[ "${1:-}" == "--install" ]]; then ensure_root; install_manager_binary && disable_legacy_automation; exit $?; fi
-if [[ "${1:-}" == "--transparent" ]]; then ensure_root; transparent_menu; exit $?; fi
 if [[ "${1:-}" == "--fix-wg-port" ]]; then
   ensure_root
   run_maintenance_action wg_fix_peer_port "${2:-}" "${3:-}"
@@ -5617,7 +5761,7 @@ if [[ "${1:-}" == "--service" ]]; then
 fi
 
 ensure_root
-disable_legacy_automation || { err_msg "Could not disable old automation"; exit 1; }
+bootstrap_runtime_repairs >/dev/null 2>&1 || true
 while true; do
   show_menu
 done
