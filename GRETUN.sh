@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-# GRE-TUN 12.1.0 | English UI | local file installation
-APP_VERSION="12.1.0"
+# GRE-TUN 12.2.0 | English UI | local file installation
+APP_VERSION="12.2.0"
 GRE_CONFIG_DIR="/etc/gre-tunnels"
 GRE_LEGACY_CONF_FILE="/etc/gre-tunnel.conf"
 INSTALL_BIN="/usr/local/bin/gretun-manager.sh"
@@ -566,7 +566,7 @@ load_values() {
     [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || return 1
     key=${BASH_REMATCH[1]}; value=${BASH_REMATCH[2]}
     case "$key" in
-      TUNNEL_TYPE|TUNNEL_ID|TUN_IFACE|TUN_KEY|ROLE|SERVER_ROLE|LOCAL_PUBLIC_IP|REMOTE_PUBLIC_IP|LOCAL_GRE_IP|REMOTE_GRE_IP|LOCAL_GREPLUS_IP|REMOTE_GREPLUS_IP|GREPLUS_MTU|GREPLUS_TUN_KEY|GREPLUS_TXQUEUELEN|WG_IFACE|LOCAL_WG_IP|REMOTE_WG_IP|LOCAL_WG_PORT|REMOTE_WG_PORT|WG_REMOTE_PORT_CONFIRMED|WG_ENDPOINT_MODE|WG_ENDPOINT_IP|WG_TRANSPORT_IFACE|WG_MTU|REMOTE_WG_PUBLIC_KEY|WG_PENDING|EXTRA_ALLOWED_IPS|WG_CONFIG_FILE|WG_PRIVATE_KEY_FILE|WG_PUBLIC_KEY_FILE|VIRA7_PORT|port|GRE_MTU|GREPLUS_MANUAL_MTU) ;;
+      TUNNEL_TYPE|TUNNEL_ID|TUN_IFACE|TUN_KEY|ROLE|SERVER_ROLE|LOCAL_PUBLIC_IP|REMOTE_PUBLIC_IP|LOCAL_GRE_IP|REMOTE_GRE_IP|LOCAL_GREPLUS_IP|REMOTE_GREPLUS_IP|GREPLUS_MTU|GREPLUS_TUN_KEY|GREPLUS_TXQUEUELEN|WG_IFACE|LOCAL_WG_IP|REMOTE_WG_IP|LOCAL_WG_PORT|REMOTE_WG_PORT|WG_REMOTE_PORT_CONFIRMED|WG_ENDPOINT_MODE|WG_ENDPOINT_IP|WG_TRANSPORT_IFACE|WG_MTU|REMOTE_WG_PUBLIC_KEY|WG_PENDING|EXTRA_ALLOWED_IPS|WG_CONFIG_FILE|WG_PRIVATE_KEY_FILE|WG_PUBLIC_KEY_FILE|VIRA7_PORT|port|GRE_MTU|GREPLUS_MANUAL_MTU|GREPLUS_QUEUE|GREPLUS_VERIFIED) ;;
       *) continue ;;
     esac
     if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:-1}; fi
@@ -584,6 +584,7 @@ safe_gre_edit() (
   file="$("${type}_config_file" "$id")"; ifc="$("${type}_iface" "$id")"
   tmp="$(mktemp -d)" || return 1
   trap 'rm -rf "$tmp"' EXIT
+  if [[ $type == gre && $id == 1 && ! -f $file && -f $GRE_LEGACY_CONF_FILE ]]; then file="$GRE_LEGACY_CONF_FILE"; fi
   if [[ -f $file ]]; then
     cp -p "$file" "$tmp/config" || return 1
     ( "${type}_load_config" "$id" && validate_ipv4 "$REMOTE_PUBLIC_IP" && validate_ipv4 "$LOCAL_PUBLIC_IP" ) || { err_msg "Invalid original config"; return 1; }
@@ -1206,13 +1207,7 @@ gre_menu_config_tunnel() {
   local GRE_MTU=1390 selected_role existing_local_ip existing_remote_ip
   selected_role="$ROLE"
   echo
-  prompt_tunnel_id "Enter GRE tunnel number before IP [1-254]: " || return
-  existing_local_ip=""
-  existing_remote_ip=""
-  if gre_load_config "$TUNNEL_ID"; then
-    existing_local_ip="${LOCAL_PUBLIC_IP:-}"
-    existing_remote_ip="${REMOTE_PUBLIC_IP:-}"
-  fi
+  existing_local_ip=""; existing_remote_ip=""
   ROLE="$selected_role"
   echo
   gre_print_ip_plan "$TUNNEL_ID"
@@ -1416,26 +1411,155 @@ greplus_collect_ids() {
 valid_mtu() {
   [[ $1 =~ ^[1-9][0-9]{2,3}$ ]] && (( $1 >= 576 && $1 <= 9000 )) || { err_msg "MTU must be between 576 and 9000"; return 1; }
 }
+# IPv4 with keyed GRE: 20 IPv4 + 8 keyed GRE. For an outer ICMP
+# probe, the ICMP/IP headers also occupy 28 bytes.
+gp_ceiling() {
+  local route dev n
+  route="$(ip -4 route get "$REMOTE_PUBLIC_IP" from "$LOCAL_PUBLIC_IP")" || return 1
+  [[ $route =~ [[:space:]]dev[[:space:]]+([^[:space:]]+) ]] || return 1
+  dev=${BASH_REMATCH[1]}
+  [[ $dev != greplus* && $dev != wgtun* && $dev != lo ]] || return 1
+  n="$(ip -o link show dev "$dev")" || return 1
+  [[ $n =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]] || return 1
+  n=$((BASH_REMATCH[1]-28))
+  (( n >= 576 )) || return 1
+  (( n <= 1472 )) || n=1472
+  echo "$n"
+}
+gp_probe() {
+  # Require two answers. A single lost packet need not reduce the MTU.
+  local bind=$1 host=$2 payload=$3 result
+  result="$(LC_ALL=C ping -4 -n -I "$bind" -M do -s "$payload" -c 3 -i 0.15 -W 1 -w 2 "$host" 2>/dev/null)" || :
+  [[ $result =~ ([23])[[:space:]]received ]]
+}
+gp_search() {
+  local bind=$1 host=$2 hi=$3 overhead=$4 lo mid
+  if gp_probe "$bind" "$host" "$((hi-overhead))"; then echo "$hi"; return 0; fi
+  lo=1280
+  if (( hi <= lo )) || ! gp_probe "$bind" "$host" "$((lo-overhead))"; then return 1; fi
+  while ((hi-lo>8)); do
+    mid=$(((hi+lo)/2))
+    if gp_probe "$bind" "$host" "$((mid-overhead))"; then lo=$mid; else hi=$mid; fi
+  done
+  echo "$lo"
+}
 greplus_detect_mtu() {
-  local remote_ip="$1" route parent_dev parent_mtu max_inner candidate
-  route="$(ip -4 route get "$remote_ip" from "$LOCAL_PUBLIC_IP" 2>/dev/null | head -n1 || true)"
-  parent_dev="$(awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' <<< "$route")"
-  parent_mtu="$(ip -o link show dev "$parent_dev" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="mtu") {print $(i+1); exit}}')"
-  [[ "$parent_mtu" =~ ^[0-9]+$ ]] || parent_mtu=1500
-  max_inner=$((parent_mtu - 28))
-  [ "$max_inner" -gt 1472 ] && max_inner=1472
-  ((max_inner >= 576)) || return 1
-  if command -v ping >/dev/null 2>&1; then
-    for candidate in "$max_inner" "$GREPLUS_FALLBACK_MTU" 1400; do
-      [ "$candidate" -le "$max_inner" ] || continue
-      if ping -4 -n -M do -I "$LOCAL_PUBLIC_IP" -c 2 -W 1 -s "$candidate" "$remote_ip" >/dev/null 2>&1; then
-        echo "$candidate"
-        return 0
+  local cap
+  cap="$(gp_ceiling)" || { echo "No usable IPv4 uplink found" >&2; return 1; }
+  if command -v ping >/dev/null && gp_probe "$LOCAL_PUBLIC_IP" "$REMOTE_PUBLIC_IP" 64; then
+    gp_search "$LOCAL_PUBLIC_IP" "$REMOTE_PUBLIC_IP" "$cap" 0 && return 0
+  fi
+  (( cap <= 1400 )) || cap=1400
+  echo "Outer MTU unconfirmed. Using provisional MTU $cap. Run Update after both ends are up." >&2
+  echo "$cap"
+}
+gp_sample() {
+  local raw
+  raw="$(LC_ALL=C ping -4 -n -I "$1" -c 12 -i 0.12 -w 4 -W 1 "$2" 2>/dev/null)" || :
+  printf '%s\n' "$raw" | awk '
+  /time[=<]/ {sub(/^.*time[=<]/,""); v=$1+0; if(n){d=v-last; j+=d<0?-d:d} last=v; sum+=v;n++}
+  END{if(n<2){print "Insufficient replies"; exit 1}
+  printf "RTT avg %.2f ms | mean absolute RTT change %.2f ms | replies %d/12\n",sum/n,j/(n-1),n}'
+}
+gp_queue() {
+  case "$2" in
+    fq_codel) tc qdisc replace dev "$1" root fq_codel limit 1024 target 5ms interval 100ms ;;
+    fq) tc qdisc replace dev "$1" root fq ;;
+    *) return 1 ;;
+  esac
+}
+gp_link_values() {
+  local data
+  data="$(ip -o link show dev "$1")" || return 1
+  [[ $data =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]] || return 1
+  live_mtu=${BASH_REMATCH[1]}
+  [[ $data =~ [[:space:]]qlen[[:space:]]+([0-9]+) ]] || return 1
+  live_len=${BASH_REMATCH[1]}
+}
+gp_live_update() (
+  local id=$1 expected=$2 policy=$3 file ifc old len cap proposed backup q info addr live_mtu live_len saving=""
+  local committed=0 link_changed=0 queue_changed=0 oldq target_len nextq dep
+  file="$(greplus_config_file "$id")"; ifc="$(greplus_iface "$id")"
+  [[ $(sha256sum "$file") == "$expected" ]] || { err_msg "Config changed. Select again."; return 1; }
+  greplus_load_config "$id" || return 1
+  validate_ipv4 "${LOCAL_PUBLIC_IP:-}" && validate_ipv4 "${REMOTE_PUBLIC_IP:-}" && validate_ipv4 "${REMOTE_GREPLUS_IP:-}" || return 1
+  [[ ${ROLE:-} == 1 || ${ROLE:-} == 2 ]] || return 1
+  [[ ${LOCAL_GREPLUS_IP:-} == "$(greplus_inner_ip_for_role "$id" "$ROLE")/30" && $REMOTE_GREPLUS_IP == "$(greplus_remote_inner_ip_for_role "$id" "$ROLE")" ]] || { err_msg "Nonstandard inner addresses. No changes."; return 1; }
+  tunnel_iface_is_up "$ifc" && gp_link_values "$ifc" || { err_msg "Live update needs an UP interface."; return 1; }
+  old=$live_mtu; len=$live_len
+  info="$(ip -d -o link show dev "$ifc")" || return 1
+  addr="$(ip -4 -o addr show dev "$ifc")" || return 1
+  [[ " $info " == *" gre "* && " $info " == *" local $LOCAL_PUBLIC_IP "* && " $info " == *" remote $REMOTE_PUBLIC_IP "* && " $addr " == *" inet $LOCAL_GREPLUS_IP "* ]] || { err_msg "Saved and live addresses differ. No changes."; return 1; }
+  q="$(tc qdisc show dev "$ifc")" || return 1
+  [[ $q =~ ^qdisc[[:space:]]+([^[:space:]]+) ]] || return 1
+  oldq=${BASH_REMATCH[1]}; nextq=$oldq; target_len=$len
+  case "$policy:$oldq" in
+    latency:fq) nextq=fq_codel; target_len=1024 ;;
+    throughput:fq_codel) nextq=fq; target_len=10000 ;;
+    latency:fq_codel|throughput:fq|keep:fq|keep:fq_codel) ;;
+    *) err_msg "Unsupported custom queue. No changes."; return 1 ;;
+  esac
+  [[ $q =~ [[:space:]](0|[89a-fA-F][[:xdigit:]]{3}):[[:space:]]root([[:space:]]|$) ]] || { err_msg "Custom queue handle. No changes."; return 1; }
+  if [[ $nextq != "$oldq" ]]; then
+    echo "Current: $q"
+    echo "Switching resets queue parameters to profile defaults."
+  fi
+  echo "Before ($ifc, MTU $old, $oldq)"
+  gp_sample "$ifc" "$REMOTE_GREPLUS_IP" || { err_msg "Inner ICMP unavailable. Keeping existing settings."; return 1; }
+  cap="$(gp_ceiling)" || return 1
+  if ((cap>old)) && ! gp_probe "$LOCAL_PUBLIC_IP" "$REMOTE_PUBLIC_IP" "$cap"; then cap=$old; fi
+  proposed=$cap
+  if ((proposed<=old)); then
+    proposed="$(gp_search "$ifc" "$REMOTE_GREPLUS_IP" "$proposed" 28)" || { err_msg "MTU not confirmed"; return 1; }
+  fi
+  backup="$(mktemp "$GREPLUS_CONFIG_DIR/.before-$id.XXXXXXXX")" || return 1
+  cp -p "$file" "$backup" || return 1
+  echo "Saved settings: $backup"
+  gp_restore() {
+    ((committed==0)) || return 0
+    warn_msg "Update did not pass. Restoring previous settings."
+    if ((link_changed)); then ip link set dev "$ifc" mtu "$old" txqueuelen "$len" || err_msg "Check live MTU and queue length"; fi
+    if ((queue_changed)); then gp_queue "$ifc" "$oldq" || err_msg "Check root queue"; fi
+    if [[ -n ${saving:-} ]]; then cp -p "$backup" "$file" || err_msg "Restore $backup manually"; fi
+  }
+  trap gp_restore EXIT
+  trap 'exit 1' HUP TERM INT
+  if ((proposed>old)); then
+    link_changed=1
+    ip link set dev "$ifc" mtu "$proposed" || return 1
+    if ! gp_probe "$ifc" "$REMOTE_GREPLUS_IP" "$((proposed-28))"; then
+      ip link set dev "$ifc" mtu "$old" || return 1
+      proposed="$(gp_search "$ifc" "$REMOTE_GREPLUS_IP" "$old" 28)" || return 1
+    fi
+  fi
+  if ((proposed<old)); then
+    for dep in $(wg_collect_ids); do
+      if wg_uses_transport_tunnel "$dep" greplus "$id" && (wg_load_meta "$dep" && (( ${WG_MTU:-1420}+60 > proposed ))); then
+        err_msg "Would exceed parent MTU for wgtun$dep. No change."; return 1
       fi
     done
   fi
-  [ "$max_inner" -lt "$GREPLUS_FALLBACK_MTU" ] && echo "$max_inner" || echo "$GREPLUS_FALLBACK_MTU"
-}
+  if ((proposed!=old || target_len!=len)); then
+    link_changed=1
+    ip link set dev "$ifc" mtu "$proposed" txqueuelen "$target_len" || return 1
+  fi
+  if [[ $nextq != "$oldq" ]]; then
+    gp_queue "$ifc" "$nextq" || return 1
+    queue_changed=1
+  fi
+  gp_link_values "$ifc" && [[ $live_mtu == "$proposed" && $live_len == "$target_len" ]] || return 1
+  [[ $(tc qdisc show dev "$ifc") == "qdisc $nextq "* ]] || return 1
+  gp_probe "$ifc" "$REMOTE_GREPLUS_IP" "$((proposed-28))" || return 1
+  echo "After ($ifc, MTU $proposed, $nextq)"
+  gp_sample "$ifc" "$REMOTE_GREPLUS_IP" || return 1
+  [[ $(sha256sum "$file") == "$expected" ]] || return 1
+  GREPLUS_MTU=$proposed; GREPLUS_MANUAL_MTU=auto; GREPLUS_TXQUEUELEN=$target_len
+  GREPLUS_QUEUE=$nextq; GREPLUS_VERIFIED=1
+  saving=1
+  greplus_save_config || return 1
+  committed=1
+  ok_msg "$ifc updated in place. No service restart."
+)
 greplus_save_config() {
   local file temporary
   mkdir -p "$GREPLUS_CONFIG_DIR" || return 1
@@ -1449,6 +1573,8 @@ greplus_save_config() {
     write_var REMOTE_PUBLIC_IP "$REMOTE_PUBLIC_IP"
     write_var LOCAL_GREPLUS_IP "$LOCAL_GREPLUS_IP"
     write_var REMOTE_GREPLUS_IP "$REMOTE_GREPLUS_IP"
+    write_var GREPLUS_QUEUE "${GREPLUS_QUEUE:-fq}"
+    write_var GREPLUS_VERIFIED "${GREPLUS_VERIFIED:-0}"
     write_var GREPLUS_MTU "$GREPLUS_MTU"
     write_var GREPLUS_MANUAL_MTU "${GREPLUS_MANUAL_MTU:-auto}"
     write_var GREPLUS_TUN_KEY "$GREPLUS_TUN_KEY"
@@ -1461,7 +1587,7 @@ greplus_save_config() {
 greplus_load_config() {
   local id="$1" file
   validate_tunnel_id "$id" || return 1
-  GREPLUS_MANUAL_MTU=auto
+  GREPLUS_MANUAL_MTU=auto; GREPLUS_QUEUE=fq; GREPLUS_VERIFIED=0
   file="$(greplus_config_file "$id")"
   [ -f "$file" ] || return 1
   unset TUNNEL_TYPE TUNNEL_ID ROLE LOCAL_PUBLIC_IP REMOTE_PUBLIC_IP LOCAL_GREPLUS_IP REMOTE_GREPLUS_IP GREPLUS_MTU GREPLUS_TUN_KEY GREPLUS_TXQUEUELEN
@@ -1493,7 +1619,11 @@ greplus_create_tunnel() {
     REMOTE_GREPLUS_IP="10.30.$TUNNEL_ID.1"
   fi
   local_ipv4_is_assigned "$LOCAL_PUBLIC_IP" || { err_msg "Selected local IP is not assigned: $LOCAL_PUBLIC_IP"; return 1; }
-  if [[ ${GREPLUS_MANUAL_MTU:-auto} == auto ]]; then
+  if [[ $interactive == 0 && ${GREPLUS_VERIFIED:-0} == 1 ]]; then
+    local upper
+    upper="$(gp_ceiling)" || return 1
+    if ((GREPLUS_MTU>upper)); then GREPLUS_MTU=$upper; GREPLUS_VERIFIED=0; fi
+  elif [[ ${GREPLUS_MANUAL_MTU:-auto} == auto ]]; then
     GREPLUS_MTU="$(greplus_detect_mtu "$REMOTE_PUBLIC_IP")" || return 1
   else GREPLUS_MTU="$GREPLUS_MANUAL_MTU"; fi
   valid_mtu "$GREPLUS_MTU" || return 1
@@ -1511,7 +1641,9 @@ greplus_create_tunnel() {
   ip link set "$ifc" mtu "$GREPLUS_MTU" txqueuelen "$GREPLUS_TXQUEUELEN" up || { ip tunnel del "$ifc" 2>/dev/null || true; return 1; }
   apply_tunnel_sysctls "$ifc" || return 1
   local qdisc=unchanged
-  if command -v tc >/dev/null && tc qdisc replace dev "$ifc" root fq; then qdisc=fq; fi
+  if gp_queue "$ifc" "${GREPLUS_QUEUE:-fq}"; then qdisc="${GREPLUS_QUEUE:-fq}"
+  elif gp_queue "$ifc" fq; then qdisc=fq; GREPLUS_QUEUE=fq; warn_msg "Using fq fallback"
+  else warn_msg "Could not set queue. Check tc."; fi
   greplus_save_config || return 1
   greplus_apply_firewall "$TUNNEL_ID" || return 1
   if [ "$interactive" -eq 1 ]; then greplus_install_service "$TUNNEL_ID" || return 1; fi
@@ -1551,6 +1683,7 @@ greplus_install_service() {
   systemctl restart "$(greplus_service_name "$id")"
 }
 greplus_supervisor() {
+  local next_fw=0
   local id="$1" ifc target failures=0
   validate_tunnel_id "$id" || return 1
   trap 'exit 0' TERM INT HUP
@@ -1560,9 +1693,12 @@ greplus_supervisor() {
       continue
     fi
     greplus_load_config "$id" || return 1
-    ifc="$(greplus_iface "$id")"; target="$REMOTE_GREPLUS_IP"
-    if ! iptables -w 3 -C INPUT -p gre -s "$REMOTE_PUBLIC_IP" -d "$LOCAL_PUBLIC_IP" -m comment --comment "gretun-link-$ifc" -j ACCEPT 2>/dev/null; then
-      greplus_apply_firewall "$id" || diagnostic_event WARN "$ifc" "Firewall repair failed"
+    ifc="greplus$id"; target="$REMOTE_GREPLUS_IP"
+    if ((SECONDS >= next_fw)); then
+      next_fw=$((SECONDS+60))
+      if ! iptables -w 3 -C INPUT -p gre -s "$REMOTE_PUBLIC_IP" -d "$LOCAL_PUBLIC_IP" -m comment --comment "gretun-link-$ifc" -j ACCEPT 2>/dev/null; then
+        greplus_apply_firewall "$id" || diagnostic_event WARN "$ifc" "Firewall repair failed"
+      fi
     fi
     if ! tunnel_iface_is_up "$ifc"; then
       if [ "$AUTO_REPAIR_MISSING_INTERFACE" -eq 1 ]; then
@@ -1578,7 +1714,7 @@ greplus_supervisor() {
       else
         diagnostic_event "ERROR" "greplus-$id" "interface $ifc is missing/down; automatic repair is disabled"
       fi
-    elif transport_has_recent_wg_handshake greplus "$id" || quick_tunnel_ping "$ifc" "$target"; then
+    elif ping -4 -n -I "$ifc" -c 1 -W 2 "$target" >/dev/null 2>&1 || transport_has_recent_wg_handshake greplus "$id"; then
       if [ "$failures" -gt 0 ]; then
         diagnostic_event "RECOVERED" "greplus-$id" "inner ping recovered after $failures failed probe(s); tunnel was not recreated"
       fi
@@ -1607,26 +1743,12 @@ greplus_supervisor() {
   done
 }
 greplus_menu_config_tunnel() {
-  show_header "Configure GRE Plus Tunnel"
-  prompt_role || return
-  local GREPLUS_MANUAL_MTU=auto GREPLUS_TXQUEUELEN="$GREPLUS_DEFAULT_TXQUEUELEN"
-  local selected_role="$ROLE" existing_local="" existing_remote=""
-  prompt_tunnel_id "Enter GRE Plus tunnel number [1-254]: " || return
-  if greplus_load_config "$TUNNEL_ID"; then
-    existing_local="${LOCAL_PUBLIC_IP:-}"; existing_remote="${REMOTE_PUBLIC_IP:-}"
-  fi
-  ROLE="$selected_role"
-  echo "Interface: $(greplus_iface "$TUNNEL_ID")"
-  echo "Iran/Kharej IPs: 10.30.$TUNNEL_ID.1/30 <-> 10.30.$TUNNEL_ID.2/30"
-  echo "Service: $(greplus_service_name "$TUNNEL_ID")"
-  echo "No encryption; use only when lightweight kernel GRE is desired."
-  prompt_local_tunnel_ip "${existing_local:-$(detect_local_public_ip || true)}" "Enter LOCAL public IPv4 for GRE Plus" || return
-  prompt_remote_public_ip "$existing_remote" || return
-  local mtu_input
-  read -rp "MTU [Enter=${GREPLUS_MANUAL_MTU:-auto}, auto or number, 00=back]: " mtu_input || return 99
-  [[ $mtu_input != 00 ]] || return 99
-  GREPLUS_MANUAL_MTU="${mtu_input:-${GREPLUS_MANUAL_MTU:-auto}}"
-  [[ $GREPLUS_MANUAL_MTU == auto ]] || valid_mtu "$GREPLUS_MANUAL_MTU" || return 1
+  local GREPLUS_MANUAL_MTU=auto GREPLUS_TXQUEUELEN=1024 GREPLUS_QUEUE=fq_codel GREPLUS_VERIFIED=0
+  local GREPLUS_MTU="" GREPLUS_TUN_KEY=""
+  prompt_role || return $?
+  echo "Interface: greplus$TUNNEL_ID | MTU: auto | Queue: fq_codel"
+  prompt_local_tunnel_ip "$(detect_local_public_ip || true)" "LOCAL public IPv4" || return $?
+  prompt_remote_public_ip "" || return $?
   run_maintenance_action safe_gre_edit greplus
 }
 greplus_list_tunnels() {
@@ -2315,14 +2437,14 @@ wg_menu_config_tunnel() {
   local selected_role existing_local_ip existing_remote_ip existing_peer_key
   selected_role="$ROLE"
   echo
-  prompt_tunnel_id "Enter WireGuard tunnel number before IP [1-254]: " || return
+  # The common menu has already selected the ID.
   existing_local_ip=""
   existing_remote_ip=""
   existing_peer_key=""
   local existing_wg_port existing_remote_port existing_remote_port_confirmed
   local existing_extra="" saved_mode="" saved_transport=""
   existing_wg_port=""; existing_remote_port=""; existing_remote_port_confirmed=0
-  if wg_load_meta "$TUNNEL_ID"; then
+  if [[ ${edit_action:-} != recreate ]] && wg_load_meta "$TUNNEL_ID"; then
     saved_transport="${WG_TRANSPORT_IFACE:-}"; existing_extra="${EXTRA_ALLOWED_IPS:-}"; saved_mode="${WG_ENDPOINT_MODE:-public}"
     existing_local_ip="${LOCAL_PUBLIC_IP:-}"
     existing_remote_ip="${REMOTE_PUBLIC_IP:-}"
@@ -2859,7 +2981,7 @@ enable_ip_forward() {
 declare -a INV_TYPE INV_ID INV_IFACE INV_LOCAL INV_TARGET INV_LOCAL_PUBLIC INV_REMOTE_PUBLIC INV_STATE INV_DESC
 build_tunnel_inventory() {
   local TUNNEL_TYPE TUNNEL_ID TUN_IFACE TUN_KEY ROLE SERVER_ROLE LOCAL_PUBLIC_IP REMOTE_PUBLIC_IP
-  local GRE_MTU GREPLUS_MANUAL_MTU LOCAL_GRE_IP REMOTE_GRE_IP LOCAL_GREPLUS_IP REMOTE_GREPLUS_IP GREPLUS_MTU GREPLUS_TUN_KEY GREPLUS_TXQUEUELEN
+  local GRE_MTU GREPLUS_MANUAL_MTU GREPLUS_QUEUE GREPLUS_VERIFIED LOCAL_GRE_IP REMOTE_GRE_IP LOCAL_GREPLUS_IP REMOTE_GREPLUS_IP GREPLUS_MTU GREPLUS_TUN_KEY GREPLUS_TXQUEUELEN
   local WG_IFACE LOCAL_WG_IP REMOTE_WG_IP LOCAL_WG_PORT REMOTE_WG_PORT WG_REMOTE_PORT_CONFIRMED WG_ENDPOINT_MODE WG_ENDPOINT_IP
   local WG_TRANSPORT_IFACE WG_MTU REMOTE_WG_PUBLIC_KEY WG_PENDING EXTRA_ALLOWED_IPS
   local WG_CONFIG_FILE WG_PRIVATE_KEY_FILE WG_PUBLIC_KEY_FILE
@@ -3078,17 +3200,65 @@ heal_remaining_tunnels_after_remove() {
   done <<< "$ids"
   ok_msg "Remaining tunnel firewall/health check finished."
 }
-menu_config_tunnel() {
-  show_header "Create / Update Tunnel"
-  ask_tunnel_type || return
-  case "$SELECTED_TUNNEL_TYPE" in
-    gre) gre_menu_config_tunnel ;;
+saved_update() (
+  local type="$1" id="$2" file="$3" digest="$4"
+  [[ $(sha256sum "$file") == "$digest" ]] || { err_msg "Config changed"; return 1; }
+  case "$type" in
+    gre) gre_load_config "$id" && safe_gre_edit gre ;;
     wireguard)
-      wg_menu_config_tunnel
-      ;;
+      wg_load_meta "$id" || return 1
+      [[ -n $REMOTE_WG_PUBLIC_KEY ]] || { err_msg "Pending key. Use option 3 to complete setup."; return 1; }
+      case "$WG_ENDPOINT_MODE" in
+        gre|greplus) WG_MTU="$(wg_mtu_for_gre "$id")" || return 1 ;;
+        public) WG_MTU="${WG_MTU:-1420}" ;;
+        *) err_msg "Unsupported legacy endpoint"; return 1 ;;
+      esac
+      wg_commit_and_start "$id" ;;
+  esac
+)
+menu_config_tunnel() (
+  show_header "Create / Update Tunnel"
+  ask_tunnel_type || return $?
+  prompt_tunnel_id "Tunnel number [1-254, 00=back]: " || return $?
+  local id="$TUNNEL_ID" type="$SELECTED_TUNNEL_TYPE" file digest choice policy edit_action=new
+  case "$type" in
+    gre) file="$(gre_config_file "$id")"
+      if [[ $id == 1 && ! -f $file && -f $GRE_LEGACY_CONF_FILE ]]; then file="$GRE_LEGACY_CONF_FILE"; fi ;;
+    greplus) file="$(greplus_config_file "$id")" ;;
+    wireguard) file="$(wg_meta_file "$id")" ;;
+  esac
+  if [[ -f $file ]]; then
+    digest="$(sha256sum "$file")" || return 1
+    echo "Saved $type tunnel $id"
+    echo "1) Update - keep role and IPs"
+    echo "2) Recreate - ask for role and IPs again (interrupts traffic)"
+    [[ $type != wireguard ]] || echo "3) Edit peer settings / complete pending setup"
+    read -rp "Choose [00=back]: " choice || return 99
+    case "$choice" in
+      1)
+        if [[ $type == greplus ]]; then
+          echo "1) Low latency (FQ-CoDel)   2) Throughput (fq)   3) Keep current queue"
+          echo "Changing queue can drop queued packets. MTU will be tested automatically."
+          read -rp "Profile [Enter=1, 00=back]: " policy || return 99
+          case "${policy:-1}" in 1) policy=latency ;; 2) policy=throughput ;; 3) policy=keep ;; *) return 99 ;; esac
+          run_maintenance_action gp_live_update "$id" "$digest" "$policy"
+          return $?
+        fi
+        confirm_yes "Reapply saved settings and restart $type $id?" || return 99
+        run_maintenance_action saved_update "$type" "$id" "$file" "$digest"
+        return $? ;;
+      2) edit_action=recreate
+        confirm_yes "Recreate $type $id? Active traffic will be interrupted." || return 99 ;;
+      3) [[ $type == wireguard ]] || return 99; edit_action=edit ;;
+      *) return 99 ;;
+    esac
+  fi
+  case "$type" in
+    gre) gre_menu_config_tunnel ;;
+    wireguard) wg_menu_config_tunnel ;;
     greplus) greplus_menu_config_tunnel ;;
   esac
-}
+)
 status_check() {
   show_header "Tunnel Status"
   ask_tunnel_type || return
@@ -3378,6 +3548,34 @@ speed_test_outside_server() (
   fi
   info_msg "Outside speed-test server stopped."
 )
+cpu_snapshot() {
+  local name u n k idle io irq soft steal rest
+  read -r name u n k idle io irq soft steal rest < /proc/stat || return 1
+  echo "$((u+n+k+idle+io+irq+soft+steal)) $((u+n+k+irq+soft)) $steal"
+}
+loaded_test() (
+  local dev=$1 peer=$2 seconds=$3 log pid="" a b c x y z rc=0
+  shift 3
+  log="$(mktemp)" || return 1
+  trap 'if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :; fi; rm -f "$log"' EXIT
+  trap 'exit 130' INT TERM HUP
+  read -r a b c < <(cpu_snapshot) || return 1
+  LC_ALL=C ping -4 -n -I "$dev" -i 0.2 -w "$seconds" -W 1 "$peer" > "$log" 2>/dev/null &
+  pid=$!
+  timeout --signal=INT --kill-after=5s "$((seconds+20))s" "$@" || rc=$?
+  read -r x y z < <(cpu_snapshot) || return 1
+  if ((rc!=0)); then return "$rc"; fi
+  wait "$pid" || :
+  pid=""
+  LC_ALL=C awk -v total="$((x-a))" -v busy="$((y-b))" -v steal="$((z-c))" '
+    /time[=<]/ {sub(/^.*time[=<]/,""); v=$1+0; if(n){d=v-last; j+=d<0?-d:d} last=v; sum+=v;n++}
+    /packets transmitted/ {sent=$1+0}
+    END {
+      if(n>1 && sent>0) printf "Under load: RTT %.2f ms | mean absolute RTT change %.2f ms | ICMP loss %.1f%%\n",sum/n,j/(n-1),100*(sent-n)/sent
+      else print "Insufficient ICMP data for loaded RTT"
+      if(total>0) printf "Whole host: CPU busy %.1f%% | steal %.1f%%\n",busy*100/total,steal*100/total
+    }' "$log"
+)
 tunnel_speed_test_menu() {
   show_header "Tunnel Throughput Speed Test"
   local role selected duration row idx ifc local_ip target rc saved_int interrupted=0
@@ -3435,7 +3633,7 @@ tunnel_speed_test_menu() {
     command=(iperf3 -4 -c "$target" -B "$local_ip" -p 5201 -t "$duration" -P 4 "${connect_options[@]}")
     printf 'Command: '; printf '%q ' "${command[@]}"; printf '\n'
     rc=0
-    if timeout --signal=INT --kill-after=5s "$((duration + 20))s" "${command[@]}"; then :; else rc=$?; fi
+    if loaded_test "$ifc" "$target" "$duration" "${command[@]}"; then :; else rc=$?; fi
     completed=$((completed + 1))
     if [ "$interrupted" -eq 1 ] || [ "$rc" -eq 130 ]; then
       results+=("INTERRUPTED")
@@ -4588,7 +4786,7 @@ if [[ ${BASH_SOURCE[0]} == /dev/fd/* || ${BASH_SOURCE[0]} == /proc/*/fd/* ]]; th
 fi
 if [[ ${1:-} == --install ]]; then
   ensure_root
-  for cmd in ip iptables iptables-restore flock python3 systemctl; do
+  for cmd in ip tc ping iptables iptables-restore flock python3 systemctl; do
     command -v "$cmd" >/dev/null || { err_msg "Missing $cmd"; exit 1; }
   done
   /bin/bash "${BASH_SOURCE[0]}" --check || exit 1
@@ -4598,7 +4796,7 @@ if [[ ${1:-} == --install ]]; then
 fi
 if [[ ${1:-} == --check ]]; then
   rc=0
-  for cmd in ip iptables iptables-restore flock python3 systemctl; do
+  for cmd in ip tc ping iptables iptables-restore flock python3 systemctl; do
     command -v "$cmd" >/dev/null || { err_msg "Missing $cmd"; rc=1; }
   done
   for folder in "$GRE_CONFIG_DIR" "$GREPLUS_CONFIG_DIR" "$WG_META_DIR"; do
