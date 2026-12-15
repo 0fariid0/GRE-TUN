@@ -19,8 +19,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" && ( $0 == /dev/fd/* || $0 == /proc/*/fd/* ) && 
 fi
 #!/bin/bash
 set -euo pipefail
-# GRE-TUN 12.2.1 | English UI | local and streamed launch
-APP_VERSION="12.2.1"
+# GRE-TUN 12.2.3 | English UI | local and streamed launch
+APP_VERSION="12.2.3"
 GRE_CONFIG_DIR="/etc/gre-tunnels"
 GRE_LEGACY_CONF_FILE="/etc/gre-tunnel.conf"
 INSTALL_BIN="/usr/local/bin/gretun-manager.sh"
@@ -256,7 +256,9 @@ run_maintenance_action() (
   flock -n 9 || { err_msg "Another edit is running."; return 1; }
   printf '%s %s\n' "$BASHPID" "$(date +%s)" > "$MAINTENANCE_FLAG" || return 1
   trap 'rm -f "$MAINTENANCE_FLAG"' EXIT
-  "$@"
+  if [[ $1 == gp_live_update ]]; then fw_auto || return 1; fi
+  "$@" || return $?
+  if [[ $1 != gp_live_update ]]; then fw_auto || return 1; fi
 )
 ensure_root() {
   if [ "$(id -u)" -ne 0 ]; then
@@ -1441,6 +1443,8 @@ gp_probe() {
   # Require two answers. A single lost packet need not reduce the MTU.
   local bind=$1 host=$2 payload=$3 result
   result="$(LC_ALL=C ping -4 -n -I "$bind" -M do -s "$payload" -c 3 -i 0.15 -W 1 -w 2 "$host" 2>/dev/null)" || :
+  if [[ $result =~ ([23])[[:space:]]received ]]; then return 0; fi
+  result="$(LC_ALL=C ping -4 -n -I "$bind" -M do -s "$payload" -c 3 -i 1 -W 1 -w 4 "$host" 2>&1)" || :
   [[ $result =~ ([23])[[:space:]]received ]]
 }
 gp_search() {
@@ -1465,13 +1469,43 @@ greplus_detect_mtu() {
   echo "$cap"
 }
 gp_sample() {
-  local raw
-  raw="$(LC_ALL=C ping -4 -n -I "$1" -c 12 -i 0.12 -w 4 -W 1 "$2" 2>/dev/null)" || :
-  printf '%s\n' "$raw" | awk '
-  /time[=<]/ {sub(/^.*time[=<]/,""); v=$1+0; if(n){d=v-last; j+=d<0?-d:d} last=v; sum+=v;n++}
-  END{if(n<2){print "Insufficient replies"; exit 1}
-  printf "RTT avg %.2f ms | mean absolute RTT change %.2f ms | replies %d/12\n",sum/n,j/(n-1),n}'
+  local raw rc report count interval deadline
+  for count in 12 4; do
+    if ((count==12)); then interval=0.12; deadline=4
+    else interval=1; deadline=6; fi
+    rc=0
+    raw="$(LC_ALL=C ping -4 -n -I "$1" -c "$count" -i "$interval" -w "$deadline" -W 1 "$2" 2>&1)" || rc=$?
+    if report="$(printf '%s\n' "$raw" | LC_ALL=C awk -v total="$count" '
+      /time[[:space:]]*[=<][[:space:]]*[0-9]/ {
+        sub(/^.*time[[:space:]]*[=<][[:space:]]*/,"");v=$1+0
+        if(n){d=v-last;j+=(d<0?-d:d)} last=v;sum+=v;n++
+      }
+      END{if(n<2) exit 1
+        printf "RTT avg %.2f ms | mean absolute RTT change %.2f ms | replies %d/%d\n",sum/n,j/(n-1),n,total}')"; then
+      printf '%s\n' "$report"; return 0
+    fi
+    printf 'Ping %s -> %s: fewer than two RTT samples (exit %s).\n' "$1" "$2" "$rc" >&2
+    printf '%s\n' "$raw" | tail -n 8 >&2
+    ((rc!=127)) || return 1
+    if ((count==12)); then echo 'Retrying at one-second intervals...' >&2; fi
+  done
+  return 1
 }
+gp_diagnose() (
+  local id="${1:-}" dev peer src
+  validate_tunnel_id "$id" && greplus_load_config "$id" || { err_msg "Missing or invalid GRE Plus config"; return 1; }
+  dev="greplus$id"; peer="${REMOTE_GREPLUS_IP:-}"; src="${LOCAL_GREPLUS_IP:-}"; src="${src%%/*}"
+  validate_ipv4 "$src" && validate_ipv4 "$peer" || return 1
+  echo "Read-only GRE Plus check: $dev | local $src -> peer $peer"
+  ip -br -4 addr show dev "$dev" || return 1
+  tc qdisc show dev "$dev" || :
+  ip -4 route get "$peer" from "$src" || :
+  echo 'Interface-bound echo:'
+  if gp_sample "$dev" "$peer"; then return 0; fi
+  echo 'Source-IP comparison (diagnostic only):'
+  LC_ALL=C ping -4 -n -I "$src" -c 3 -W 2 "$peer" || :
+  return 1
+)
 gp_queue() {
   case "$2" in
     fq_codel) tc qdisc replace dev "$1" root fq_codel limit 1024 target 5ms interval 100ms ;;
@@ -1516,7 +1550,7 @@ gp_live_update() (
     echo "Switching resets queue parameters to profile defaults."
   fi
   echo "Before ($ifc, MTU $old, $oldq)"
-  gp_sample "$ifc" "$REMOTE_GREPLUS_IP" || { err_msg "Inner ICMP unavailable. Keeping existing settings."; return 1; }
+  gp_sample "$ifc" "$REMOTE_GREPLUS_IP" || { err_msg "Cannot confirm inner ping. Keeping existing settings. Run --diagnose-greplus $id"; return 1; }
   cap="$(gp_ceiling)" || return 1
   if ((cap>old)) && ! gp_probe "$LOCAL_PUBLIC_IP" "$REMOTE_PUBLIC_IP" "$cap"; then cap=$old; fi
   proposed=$cap
@@ -2921,10 +2955,8 @@ wss_remove_one() {
   fi
   systemctl disable --now "$(wss_service_name "$id")" >/dev/null 2>&1 || true
   rm -f "$file"
-  if validate_port "$port" && command -v iptables >/dev/null 2>&1; then
-    while iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; do iptables -D INPUT -p tcp --dport "$port" -j ACCEPT || break; done
-  fi
-  validate_port "$port" && command -v ufw >/dev/null 2>&1 && ufw delete allow "$port/tcp" >/dev/null 2>&1 || true
+  # Preserve untagged rules. The original owner cannot be verified.
+  # Preserve externally owned UFW entries, including possible SSH rules.
 }
 # Legacy v10 Vira cleanup helpers. v11 cannot create or start Vira tunnels.
 vira7_iface_name() { echo "vira7$1"; }
@@ -2945,9 +2977,7 @@ vira7_remove_one_tunnel() {
   [ -f "$file" ] && port="$(awk -F= '$1=="VIRA7_PORT" || $1=="port" {gsub(/[\047\042[:space:]]/, "", $2); print $2; exit}' "$file" 2>/dev/null || true)"
   systemctl disable --now "$(vira7_service_name "$id")" >/dev/null 2>&1 || true
   ip link delete "$ifc" >/dev/null 2>&1 || true
-  if validate_port "$port" && command -v iptables >/dev/null 2>&1; then
-    while iptables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null; do iptables -D INPUT -p udp --dport "$port" -j ACCEPT || break; done
-  fi
+  # Preserve untagged rules. The original owner cannot be verified.
   rm -f "$file"
   echo "[OK] Legacy Vira7 tunnel $id removed."
 }
@@ -2970,9 +3000,7 @@ viratcp_remove_one_tunnel() {
   [ -f "$file" ] && port="$(awk -F= '$1=="VIRATCP_PORT" || $1=="port" {gsub(/[\047\042[:space:]]/, "", $2); print $2; exit}' "$file" 2>/dev/null || true)"
   systemctl disable --now "$(viratcp_service_name "$id")" >/dev/null 2>&1 || true
   ip link delete "$ifc" >/dev/null 2>&1 || true
-  if validate_port "$port" && command -v iptables >/dev/null 2>&1; then
-    while iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; do iptables -D INPUT -p tcp --dport "$port" -j ACCEPT || break; done
-  fi
+  # Preserve untagged rules. The original owner cannot be verified.
   rm -f "$file"
   echo "[OK] Legacy ViraTCP tunnel $id removed."
 }
@@ -4139,6 +4167,7 @@ haproxy_write_entries_file() (
   local op=start
   ((running)) && op=reload
   if systemctl "$op" haproxy && systemctl is-active --quiet haproxy && udp_reconcile apply; then
+    fw_auto || { err_msg "HAProxy changed; review UFW sync in menu 10."; return 1; }
     if ! haproxy_install_udp_service; then warn_msg "Changes live, persistence failed"; return 1; fi
     return 0
   fi
@@ -4362,6 +4391,7 @@ haproxy_sync_udp_rules() (
 )
 haproxy_repair_udp() {
   haproxy_sync_udp_rules || { err_msg "Rule sync failed"; return 1; }
+  fw_auto || return 1
   ok_msg "Managed rules verified. End-to-end traffic not tested."
 }
 haproxy_udp_self_heal_check() {
@@ -4759,6 +4789,250 @@ performance_menu() {
     esac
   done
 }
+# Persistent allow-only UFW sync. Never start, stop, reset or reload UFW.
+GRETUN_FW_DIR=/var/lib/gretun-manager/firewall
+fw_inventory() (
+  local dir="$1" kind folder f id iface src dst files
+  : > "$dir/links" || return 1
+  for kind in gre greplus wireguard; do
+    case "$kind" in
+      gre) folder=$GRE_CONFIG_DIR ;;
+      greplus) folder=$GREPLUS_CONFIG_DIR ;;
+      wireguard) folder=$WG_META_DIR ;;
+    esac
+    files=("$folder"/tunnel-*.conf)
+    if [[ $kind == gre && -f $GRE_LEGACY_CONF_FILE && ! -f $folder/tunnel-1.conf ]]; then files+=("$GRE_LEGACY_CONF_FILE"); fi
+    for f in "${files[@]}"; do
+      [[ -e $f ]] || continue
+      id=${f##*/tunnel-}; id=${id%.conf}
+      if [[ $f == "$GRE_LEGACY_CONF_FILE" ]]; then id=1; fi
+      validate_tunnel_id "$id" || { err_msg "Invalid tunnel file: $f"; return 1; }
+      case "$kind" in
+        gre)
+          gre_load_config "$id" || return 1
+          iface="gre$id"; src="${LOCAL_GRE_IP:-}"; dst="${REMOTE_GRE_IP:-}" ;;
+        greplus)
+          greplus_load_config "$id" || return 1
+          iface="greplus$id"; src="${LOCAL_GREPLUS_IP:-}"; dst="${REMOTE_GREPLUS_IP:-}" ;;
+        wireguard)
+          wg_load_meta "$id" || return 1
+          [[ -n ${REMOTE_WG_PUBLIC_KEY:-} ]] || continue
+          iface="wgtun$id"; src="${LOCAL_WG_IP:-}"; dst="${REMOTE_WG_IP:-}" ;;
+      esac
+      src=${src%%/*}; dst=${dst%%/*}
+      validate_ipv4 "$src" && validate_ipv4 "$dst" && [[ $src != "$dst" ]] || { err_msg "Invalid inner IP in $f"; return 1; }
+      if [[ $kind == wireguard ]]; then
+        validate_ipv4 "$WG_ENDPOINT_IP" && validate_port "$LOCAL_WG_PORT" && validate_port "$REMOTE_WG_PORT" || return 1
+        printf '%s %s %s %s %s %s %s\n' "$iface" "$src" "$dst" "$WG_ENDPOINT_IP" "$LOCAL_WG_PORT" "$REMOTE_WG_PORT" "${WG_TRANSPORT_IFACE:--}" >> "$dir/links" || return 1
+      else
+        validate_ipv4 "$LOCAL_PUBLIC_IP" && validate_ipv4 "$REMOTE_PUBLIC_IP" || return 1
+        printf '%s %s %s %s %s\n' "$iface" "$src" "$dst" "$LOCAL_PUBLIC_IP" "$REMOTE_PUBLIC_IP" >> "$dir/links" || return 1
+      fi
+    done
+  done
+  haproxy_export_entries > "$dir/ports" || return 1
+)
+fw_ufw() (
+  local mode="$1" tmp
+  command -v ufw >/dev/null || { err_msg "UFW is not installed. No UFW changes."; return 1; }
+  umask 077
+  tmp="$(mktemp -d)" || return 1
+  trap 'rm -rf "$tmp"' EXIT
+  if [[ $mode != preview ]]; then
+    mkdir -p "$GRETUN_FW_DIR" || return 1
+    exec 6>"$GRETUN_FW_DIR/sync.lock" || return 1
+    flock -w 15 6 || return 1
+  fi
+  fw_inventory "$tmp" || { err_msg "Inventory error. No UFW changes."; return 1; }
+  LC_ALL=C python3 - "$mode" "$tmp" "$GRETUN_FW_DIR" <<'PYUFW'
+import sys,os,re,subprocess as sp,ipaddress,shlex,json,hashlib,shutil
+from pathlib import Path
+mode,work,base=sys.argv[1:]
+work=Path(work); base=Path(base)
+def stop(reason): sys.exit('Firewall: '+reason)
+def cmd(*args,optional=False):
+ try:
+  r=sp.run(args,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,timeout=30,stdin=sp.DEVNULL)
+ except (OSError,sp.TimeoutExpired) as e:
+  if optional:return ''
+  stop(str(e))
+ if r.returncode:
+  if args[0]=='ufw' and 'prepend' in args and 'rule already exists' in r.stdout.lower():return r.stdout
+  if optional:return ''
+  stop(r.stdout.strip() or 'command failed: '+args[0])
+ return r.stdout
+def ufw(*args):return cmd('ufw',*args)
+def port(v):
+ if not v.isdecimal() or not 1<=int(v)<=65535:stop('bad port '+v)
+ return str(int(v))
+def ip(v):return str(ipaddress.ip_address(v))
+def save(path,obj):
+ tmp=path.with_suffix('.tmp')
+ tmp.write_text(json.dumps(obj,sort_keys=True)); os.replace(tmp,path)
+def status():
+ m=re.search(r'^Status: (active|inactive)\b',ufw('status'),re.M)
+ if not m:stop('Cannot establish UFW status')
+ return m[1]
+initial=status()
+state=base/'managed.json'
+owned=json.loads(state.read_text()) if state.exists() else {}
+session=os.getenv('SSH_CONNECTION','').split()
+ports=set()
+source=os.getenv('GRETUN_SSH_FROM','').strip()
+if len(session)==4:
+ ports.add(port(session[3]))
+ source=source or session[0]
+listeners=cmd('ss','-H','-ltnp',optional=True)
+for line in listeners.splitlines():
+ fields=line.split()
+ if len(fields)>4 and '"sshd"' in line:
+  ports.add(port(fields[3].rsplit(':',1)[-1]))
+if not ports or '"sshd"' not in listeners:
+ for p in re.findall(r'^port\s+(\d+)$',cmd('sshd','-T',optional=True),re.M):ports.add(port(p))
+if not ports:stop('Cannot detect SSH port. Run from an SSH session; no rules changed.')
+if not source and (base/'ssh-source').exists():source=(base/'ssh-source').read_text().strip()
+if not source:stop('No SSH client IP. Use SSH or set GRETUN_SSH_FROM to a trusted admin IP/CIDR.')
+if source!='any':
+ source=str(ipaddress.ip_network(source,strict=False)) if '/' in source else ip(source)
+if len(session)==4 and source!='any' and ipaddress.ip_address(session[0]) not in ipaddress.ip_network(source,strict=False):
+ stop('Admin range excludes the current SSH client.')
+ssh={}; rules={}
+def add(text,kind='link'):
+ key='gretun-'+kind+'-'+hashlib.sha256(text.encode()).hexdigest()[:16]
+ (ssh if kind=='ssh' else rules)[key]=text
+for p in sorted(ports,key=int):add(f'allow in proto tcp from {source} to any port {p}','ssh')
+peers={}
+for line in (work/'links').read_text().splitlines():
+ iface,src,dst,*extra=line.split()
+ if not re.fullmatch('(greplus|gre|wgtun)[0-9]+',iface):stop('invalid interface')
+ src=ip(src);dst=ip(dst);peers[dst]=(iface,src)
+ # Both addresses and the tunnel interface are mandatory. Put before private-network denies.
+ add(f'allow out on {iface} from {src} to {dst}')
+ add(f'allow in on {iface} from {dst} to {src}')
+ if iface.startswith('gre'):
+  a,b=map(ip,extra)
+  add(f'allow in proto gre from {b} to {a}')
+  add(f'allow out proto gre from {a} to {b}')
+ else:
+  peer,local,remote,parent=extra
+  peer=ip(peer);local=port(local);remote=port(remote)
+  if parent!='-' and not re.fullmatch(r'gre(?:plus)?[0-9]+',parent):stop('invalid WG parent')
+  bind='' if parent=='-' else ' on '+parent
+  add(f'allow in{bind} proto udp from {peer} to any port {local}')
+  add(f'allow out{bind} proto udp from any to {peer} port {remote}')
+for line in (work/'ports').read_text().splitlines():
+ p,target,t,proto=line.split()
+ p=port(p);t=port(t);target=ip(target)
+ if p in ports:stop('HAProxy conflicts with SSH on TCP '+p+'. No changes.')
+ add(f'allow in proto tcp from 0.0.0.0/0 to any port {p}','hap')
+ if target in peers:
+  iface,src=peers[target]
+  add(f'allow out on {iface} proto tcp from {src} to {target} port {t}','hap')
+ if proto=='tcp':
+  # UDP DNAT occurs before FORWARD. No UDP listener on the public host.
+  if target in peers:
+   iface,_=peers[target]
+   add(f'route allow out on {iface} proto udp from any to {target} port {t}','hap')
+  else:
+   add(f'route allow proto udp from any to {target} port {t}','hap')
+foreign=set()
+def snapshot():
+ out={}
+ foreign.clear()
+ for line in ufw('show','added').splitlines():
+  line=line.strip()
+  if not line.startswith('ufw '):continue
+  args=shlex.split(line)[1:]
+  if 'comment' not in args:
+   foreign.add(tuple(args));continue
+  idx=args.index('comment')
+  if len(args)!=idx+2:continue
+  tag=args[-1]
+  if re.fullmatch('gretun-(link|hap|ssh)-[0-9a-f]{16}',tag):out[tag]=args[:idx]
+  else:foreign.add(tuple(args[:idx]))
+ return out
+def syntax(text,tag):
+ a=text.split(); prefix=['route'] if a[0]=='route' else []
+ return prefix+['prepend']+a[len(prefix):]+['comment',tag]
+seen=snapshot()
+todo={k:v for k,v in {**ssh,**rules}.items() if k not in seen}
+stale={k:v for k,v in owned.items() if k not in rules and k in seen and seen[k]==v and re.fullmatch('gretun-(link|hap)-[0-9a-f]{16}',k)}
+print('UFW:',initial,'| SSH TCP:',','.join(sorted(ports)),'| admin source:',source,flush=True)
+print('Tunnel peers:',len(peers),'| desired rules:',len(ssh)+len(rules),'| missing tags:',len(todo),'| obsolete owned:',len(stale),flush=True)
+if mode=='preview':
+ for k,v in todo.items():print('+',v)
+ for k,v in stale.items():print('-',*v)
+ sys.exit()
+# Dry-run first; unsupported syntax must never trigger activation or a reset.
+for k,v in todo.items():ufw('--dry-run',*syntax(v,k))
+skipped=set()
+for group in [ssh,rules]:
+ changed=False
+ for k,v in group.items():
+  if k not in todo:continue
+  result=ufw(*syntax(v,k))
+  if 'Skipping' in result or 'already exists' in result.lower():
+   skipped.add(k); print('Existing equivalent rule retained; check its order:',v)
+  changed=True
+ if changed:seen=snapshot()
+ for k in group:
+  if k not in seen and k not in skipped:
+   # Duplicate rules can be skipped by UFW. Never claim or remove an untagged rule.
+   stop('Cannot verify '+group[k]+'. Existing policy preserved; inspect ufw show added.')
+ if group is ssh:
+  (base/'ssh-source').write_text(source+'\n')
+# Save canonical UFW forms. Only delete unchanged entries previously verified as ours.
+for k in rules:
+ if k in seen:owned[k]=seen[k]
+save(state,owned)
+for k,old in stale.items():
+ if snapshot().get(k)!=old:continue
+ if any(old[i]=='port' and old[i+1] in ports for i in range(len(old)-1)) and 'tcp' in old:
+  stop('Retaining rule that could cover the current SSH port. Review manually.')
+ if tuple(old) in foreign:stop("Duplicate external rule found; review before cleanup")
+ route=['route'] if old[0]=='route' else []
+ if old[len(route):len(route)+1]!=['allow']:stop('unexpected rule type')
+ ufw(*route,'delete',*old[len(route):])
+seen=snapshot()
+if (set(ssh)|set(rules))-set(seen)-skipped or set(stale)&set(seen):stop('verification failed. Check ufw show added.')
+save(state,{k:seen[k] for k in rules if k in seen})
+if status()!=initial:stop('UFW status changed externally. Check the host.')
+print('UFW state unchanged:',initial,'| existing equivalents:',len(skipped))
+PYUFW
+)
+fw_auto() {
+  [[ -f "$GRETUN_FW_DIR/automatic" ]] || return 0
+  fw_ufw apply || { err_msg "UFW sync failed. Check menu 10."; return 1; }
+}
+fw_menu() {
+  show_header "UFW / SSH protection"
+  echo "1) Preview all saved tunnels, HAProxy and SSH"
+  echo "2) Sync now and keep rules in sync during manager edits"
+  echo "3) Stop automatic sync (keep current rules)"
+  echo "00) Back"
+  echo "Never enables, disables, resets or reloads UFW."
+  echo "Keep your current SSH session open and verify a second login."
+  if [[ -f "$GRETUN_FW_DIR/automatic" ]]; then echo "Automatic sync: on"; else echo "Automatic sync: off"; fi
+  local choice input
+  read -rp "Choose: " choice || return 99
+  if [[ $choice == 1 || $choice == 2 ]]; then
+    echo "SSH source: Enter = current SSH client, or enter a trusted IP/CIDR."
+    echo "Only type any if SSH should be reachable from ALL addresses."
+    read -rp "SSH source [Enter=current, 00=back]: " input || return 99
+    [[ $input != 00 ]] || return 99
+    if [[ -n $input ]]; then local -x GRETUN_SSH_FROM="$input"; fi
+  fi
+  case "$choice" in
+    1) fw_ufw preview ;;
+    2) fw_ufw preview || return 1
+       echo "SSH access follows the displayed admin source. Existing SSH rules are kept."
+       confirm_yes "Apply these UFW rules and sync future edits?" || return 99
+       fw_ufw apply && touch "$GRETUN_FW_DIR/automatic" || return 1 ;;
+    3) rm -f "$GRETUN_FW_DIR/automatic" ;;
+    *) return 99 ;;
+  esac
+}
+
 show_menu() {
   show_header "GRE + GRE Plus + WireGuard Management v${APP_VERSION}"
   echo -e "${C_BOLD}${C_WHITE}Main Menu${C_RESET}"
@@ -4771,10 +5045,11 @@ show_menu() {
   echo -e "  ${C_YELLOW}7)${C_RESET} disconnect / error / restart logs"
   echo -e "  ${C_CYAN}8)${C_RESET} performance / capacity / migration tools"
   echo -e "  ${C_GREEN}9)${C_RESET} saved tunnels / interface state (read only)"
+  echo -e " ${C_GREEN}10)${C_RESET} UFW rules / SSH protection"
   echo -e "  ${C_DIM}00) Main menu / back${C_RESET}"
   echo -e "  ${C_DIM}0) Exit${C_RESET}"
   echo
-  read -rp "Choose an option [0-9]: " CHOICE || exit 0
+  read -rp "Choose an option [0-10]: " CHOICE || exit 0
   case "$CHOICE" in
     1) if menu_config_tunnel; then pause; else [[ $? == 99 ]] || pause; fi ;;
     2) if run_maintenance_action remove_tun; then pause; fi ;;
@@ -4785,12 +5060,24 @@ show_menu() {
     7) diagnostics_menu || true ;;
     8) performance_menu || true ;;
     9) list_saved_tunnels || true; pause ;;
+    10) if fw_menu; then pause; else [[ $? == 99 ]] || pause; fi ;;
     00) return_main_msg ;;
     0) echo "Bye"; exit 0 ;;
     *) err_msg "Invalid option"; sleep 1 ;;
   esac
 }
 ### Script entry
+if [[ ${1:-} == --firewall-preview || ${1:-} == --firewall-sync ]]; then
+  ensure_root
+  if [[ $1 == --firewall-preview ]]; then fw_ufw preview
+  else fw_ufw apply && touch "$GRETUN_FW_DIR/automatic" || exit 1; fi
+  exit $?
+fi
+if [[ ${1:-} == --diagnose-greplus ]]; then
+  ensure_root
+  gp_diagnose "${2:-}"
+  exit $?
+fi
 if [[ ${1:-} == --install ]]; then
   ensure_root
   for cmd in ip tc ping iptables iptables-restore flock python3 systemctl; do
@@ -4798,6 +5085,7 @@ if [[ ${1:-} == --install ]]; then
   done
   /bin/bash "${BASH_SOURCE[0]}" --check || exit 1
   install_manager_binary || exit 1
+  info_msg "UFW rules: use menu 10, option 2 to sync existing links and automatic edits. UFW activation is never performed."
   ok_msg "Installed $INSTALL_BIN. Running supervisors keep their current code until their next restart."
   exit 0
 fi
