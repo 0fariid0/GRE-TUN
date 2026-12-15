@@ -1,7 +1,26 @@
 #!/bin/bash
+# When Bash reads a process substitution, save the remaining script once.
+# Leave stdin connected to the operator. Local scripts run directly.
+if [[ ${BASH_SOURCE[0]} == "$0" && ( $0 == /dev/fd/* || $0 == /proc/*/fd/* ) && -p $0 ]]; then
+  stream_dir="$(mktemp -d /tmp/gretun-stream.XXXXXXXX)" || exit 1
+  trap 'rm -rf -- "$stream_dir"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 143' TERM
+  stream_file="$stream_dir/GRETUN.sh"
+  if ! cat < "$0" > "$stream_file" ||
+     [[ $(head -n 1 "$stream_file") != '#!/bin/bash' ]] ||
+     [[ $(tail -n 1 "$stream_file") != '# END GRE-TUN MANAGER' ]] ||
+     ! /bin/bash -n "$stream_file"; then
+    echo "Incomplete script download. Please retry." >&2
+    exit 1
+  fi
+  /bin/bash "$stream_file" "$@"
+  exit $?
+fi
+#!/bin/bash
 set -euo pipefail
-# GRE-TUN 12.2.0 | English UI | local file installation
-APP_VERSION="12.2.0"
+# GRE-TUN 12.2.1 | English UI | local and streamed launch
+APP_VERSION="12.2.1"
 GRE_CONFIG_DIR="/etc/gre-tunnels"
 GRE_LEGACY_CONF_FILE="/etc/gre-tunnel.conf"
 INSTALL_BIN="/usr/local/bin/gretun-manager.sh"
@@ -462,18 +481,10 @@ install_manager_binary() {
   target_dir="$(dirname "$INSTALL_BIN")"
   tmp="${INSTALL_BIN}.tmp.$$"
   mkdir -p "$target_dir" || return 1
-  if [[ $source_path == /dev/fd/* || $source_path == /proc/*/fd/* ]]; then echo "Save GRETUN.sh locally first." >&2; return 1; fi
   if [[ -f "$INSTALL_BIN" ]] && cmp -s "$source_path" "$INSTALL_BIN"; then return 0; fi
   rm -f "$tmp"
-  case "$source_path" in
-    /dev/fd/*|/proc/*/fd/*)
-      echo "Save GRETUN.sh locally before installing services." >&2
-      return 1 ;;
-    *)
-      [ -r "$source_path" ] || return 1
-      cp -f "$source_path" "$tmp" || { rm -f "$tmp"; return 1; }
-      ;;
-  esac
+  [[ -f $source_path && -r $source_path ]] || { err_msg "Missing manager source"; return 1; }
+  cp -f "$source_path" "$tmp" || { rm -f "$tmp"; return 1; }
   [ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
   bash -n "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
   chmod 755 "$tmp" || { rm -f "$tmp"; return 1; }
@@ -4780,10 +4791,6 @@ show_menu() {
   esac
 }
 ### Script entry
-if [[ ${BASH_SOURCE[0]} == /dev/fd/* || ${BASH_SOURCE[0]} == /proc/*/fd/* ]]; then
-  echo "Save GRETUN.sh locally and run sudo bash ./GRETUN.sh" >&2
-  exit 1
-fi
 if [[ ${1:-} == --install ]]; then
   ensure_root
   for cmd in ip tc ping iptables iptables-restore flock python3 systemctl; do
@@ -4876,3 +4883,4 @@ ensure_root
 while true; do
   show_menu
 done
+# END GRE-TUN MANAGER
