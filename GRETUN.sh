@@ -19,8 +19,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" && ( $0 == /dev/fd/* || $0 == /proc/*/fd/* ) && 
 fi
 #!/bin/bash
 set -euo pipefail
-# GRE-TUN 12.5.0 | English UI | local and streamed launch
-APP_VERSION="12.5.0"
+# GRE-TUN 12.5.2 | English UI | local and streamed launch
+APP_VERSION="12.5.2"
 GRE_CONFIG_DIR="/etc/gre-tunnels"
 GRE_LEGACY_CONF_FILE="/etc/gre-tunnel.conf"
 INSTALL_BIN="/usr/local/bin/gretun-manager.sh"
@@ -517,7 +517,7 @@ ensure_feature_dependencies() {
 }
 # Only install the exact local copy that was reviewed.
 install_manager_binary() {
-  local source_path="${BASH_SOURCE[0]:-$0}"
+  local source_path="${1:-${BASH_SOURCE[0]:-$0}}"
   local target_dir tmp
   target_dir="$(dirname "$INSTALL_BIN")"
   tmp="${INSTALL_BIN}.tmp.$$"
@@ -2986,7 +2986,7 @@ esp_install() (
     if [[ $choice == 2 ]]; then
       swanctl --terminate --ike "gt-esp$n" --timeout 5 >/dev/null 2>&1 || true
     fi
-    echo "IPsec: $(esp_status "$n") | Test: bash $INSTALL_BIN --esp-test $n"
+    echo "IPsec: $(esp_status "$n") | Use menu 4 to ping"
     return
   fi
   [[ ! -e $cfg ]] && ! ip link show "espgt$n" >/dev/null 2>&1 || { err_msg "Slot in use"; return 1; }
@@ -3369,12 +3369,11 @@ remove_tun() {
   build_tunnel_inventory || return 1
   print_tunnel_inventory full || return 1
   echo "Use row numbers, e.g. 1,3 or 1 3. 00 returns."
-  if (( ${#INV_ID[@]} < 88 )); then warn_msg "88 removes ALL tunnels."
-  else warn_msg "Type ALL to remove all tunnels."; fi
+  warn_msg "Type ALL to remove all tunnels."
   local selected idx i phase failures=0
   read -rp "Rows to remove: " selected || return 99
   if is_main_menu_token "$selected"; then return_main_msg; return 99; fi
-  if [[ $selected == 88 && ${#INV_ID[@]} -lt 88 || $selected == ALL ]]; then
+  if [[ $selected == ALL ]]; then
     echo
     echo -e "${C_RED}${C_BOLD}WARNING:${C_RESET} this will remove ALL managed GRE, GRE Plus, ESP-in-UDP and WireGuard tunnels."
     if ! confirm_yes "Are you sure?"; then
@@ -3635,13 +3634,8 @@ iperf3_prepare_firewall() {
 }
 # Tests do not restart services or alter routes.
 ping_inventory_item() {
-  local i=$(($1-1)) dst src dev bind route result stats sent received loss avg rc=0
+  local i=$(($1-1)) dst src dev bind route
   dst=${INV_TARGET[i]%%/*}; src=${INV_LOCAL[i]%%/*}; dev=${INV_IFACE[i]}
-  if (( $(ui_width) < 64 )); then
-    printf '%s  %s\n  ' "$dev" "${dst:--}"
-  else
-    printf '%-11s %-15s ' "$dev" "${dst:--}"
-  fi
   if [[ ${INV_STATE[i]} == pending-key ]] || ! validate_ipv4 "$dst" || ! tunnel_iface_is_up "$dev"; then
     warn_msg "Skipped (check link and peer)"
     return 2
@@ -3652,19 +3646,7 @@ ping_inventory_item() {
     if [[ " $route " != *" dev $dev "* ]]; then err_msg "Wrong route (see 7 > 7)"; return 1; fi
     bind="$src"
   fi
-  result="$(LC_ALL=C ping -4 -n -q -I "$bind" -c 4 -W 2 "$dst" 2>&1)" || rc=$?
-  stats=$(LC_ALL=C awk '
-    /packets transmitted/ {sent=$1; got=$4; for(i=1;i<=NF;i++) if($i ~ /%$/) loss=$i}
-    /min\/avg\/max/ {split($4,t,"/"); avg=sprintf("%.1f",t[2])}
-    END {if(sent) print sent,got,loss,(avg?avg:"-")}
-  ' <<< "$result")
-  if [[ -z $stats ]]; then err_msg "${result%%$'\n'*}"; return 1; fi
-  read -r sent received loss avg <<< "$stats"
-  if (( received == 0 )); then err_msg "0/$sent   loss $loss"; return 1; fi
-  if (( received != sent || rc != 0 )); then
-    warn_msg "$received/$sent   avg $avg ms   loss $loss"; return 1
-  fi
-  ok_msg "$received/$sent   avg $avg ms   loss $loss"
+  LC_ALL=C ping -4 -n -I "$bind" -c 4 -W 2 "$dst" || return 1
 }
 test_tunnels_menu() {
   local selected row ok=0 failed=0 skipped=0
@@ -3683,7 +3665,7 @@ test_tunnels_menu() {
     fi
   done
   if (( ${#SELECTED_ROWS[@]} > 1 )); then
-    printf '\nOK %d   Loss/error %d   Skipped %d\n' "$ok" "$failed" "$skipped"
+    printf '\nOK %d   Failed %d   Skipped %d\n' "$ok" "$failed" "$skipped"
   fi
   return 0
 }
@@ -4957,6 +4939,60 @@ fw_menu() {
   esac
 }
 
+# Only the fixed manager path on main is eligible for updates.
+github_fetch_manager() {
+  python3 - "$1" "$APP_VERSION" <<'PYUPDATE'
+import base64, hashlib, json, re, subprocess, sys, time
+from pathlib import Path
+def version(v):
+    return tuple(map(int,v.split(".")))
+def main():
+    url = "https://api.github.com/repos/0fariid0/GRE-TUN/contents/GRETUN.sh?ref=main&fresh=" + str(time.time_ns())
+    obj = json.loads(subprocess.check_output([
+        "curl","-q","-fsS","--proto","=https","--connect-timeout","6","--max-time","20",
+        "--retry","1","--max-filesize","5000000","-H","Cache-Control: no-cache, no-store, max-age=0",
+        "-H","Pragma: no-cache",url]))
+    sha = obj["sha"]
+    if obj["type"]!="file" or obj["path"]!="GRETUN.sh" or obj["encoding"]!="base64":
+        raise ValueError("unexpected GitHub response")
+    if not re.fullmatch("[0-9a-f]{40}",sha) or not 1 <= obj["size"] <= 1048576:
+        raise ValueError("unexpected file metadata")
+    data = base64.b64decode("".join(obj["content"].split()),validate=True)
+    identity = b"blob %d\0" % len(data) + data
+    if len(data)!=obj["size"] or hashlib.sha1(identity).hexdigest()!=sha:
+        raise ValueError("file verification failed")
+    m = re.search(rb'^APP_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$',data,re.M)
+    if not m or not data.startswith(b"#!/bin/bash\n") or not data.rstrip().endswith(b"# END GRE-TUN MANAGER"):
+        raise ValueError("incomplete or unsupported manager")
+    ver = version(m[1].decode())
+    print("GitHub main  |  GRETUN.sh  |  v"+m[1].decode())
+    if ver < version(sys.argv[2]):
+        raise ValueError("GitHub is older than this menu. Downgrade skipped.")
+    Path(sys.argv[1]).write_bytes(data)
+try:
+    main()
+except Exception as exc:
+    sys.exit("Update failed: "+str(exc))
+PYUPDATE
+}
+github_stage_manager() (
+  local work
+  command -v curl >/dev/null && command -v python3 >/dev/null && command -v flock >/dev/null ||
+    { err_msg "Update requires curl, python3 and flock."; return 1; }
+  work="$(mktemp -d)" || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  info_msg "Checking 0fariid0/GRE-TUN on GitHub..."
+  github_fetch_manager "$work/GRETUN.sh" || return 1
+  /bin/bash -n "$work/GRETUN.sh" || return 1
+  exec 9>/run/gretun-edit.lock || return 1
+  flock -n 9 || { err_msg "Another edit is running."; return 1; }
+  install_manager_binary "$work/GRETUN.sh" || return 1
+)
+github_update() {
+  github_stage_manager || { err_msg "Update cancelled. Keeping this menu."; return 1; }
+  exec /bin/bash "$INSTALL_BIN"
+}
+
 show_menu() {
   show_header "Tunnels"
   ui_option 1 "Create or update" "$C_GREEN"
@@ -4974,7 +5010,8 @@ show_menu() {
   echo
   ui_option 0 "Exit" "$C_DIM"
   echo
-  read -rp "Choose an option [0-10]: " CHOICE || exit 0
+  printf '  %b88  Update from GitHub%b\n\n' "$C_DIM" "$C_RESET"
+  read -rp "Choose [0-10/88]: " CHOICE || exit 0
   case "$CHOICE" in
     1) ui_action menu_config_tunnel ;;
     2) ui_action run_maintenance_action remove_tun ;;
@@ -4986,6 +5023,7 @@ show_menu() {
     8) performance_menu || true ;;
     9) ui_action list_saved_tunnels ;;
     10) ui_action fw_menu ;;
+    88) ui_action github_update ;;
     00) return_main_msg ;;
     0) echo "Bye"; exit 0 ;;
     *) err_msg "Invalid option"; sleep 1 ;;
