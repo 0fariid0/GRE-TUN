@@ -19,8 +19,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" && ( $0 == /dev/fd/* || $0 == /proc/*/fd/* ) && 
 fi
 #!/bin/bash
 set -euo pipefail
-# GRE-TUN 12.5.3 | English UI | local and streamed launch
-APP_VERSION="12.5.3"
+# GRE-TUN 12.6.0 | English UI | local and streamed launch
+APP_VERSION="12.6.0"
 GRE_CONFIG_DIR="/etc/gre-tunnels"
 GRE_LEGACY_CONF_FILE="/etc/gre-tunnel.conf"
 INSTALL_BIN="/usr/local/bin/gretun-manager.sh"
@@ -286,7 +286,7 @@ list_local_ipv4s() {
   ip -o -4 addr show scope global 2>/dev/null | awk '
     {
       split($4,a,"/"); dev=$2; sub(/@.*/, "", dev)
-      if (dev ~ /^(espgt|gre|greplus|wgtun)[0-9]+$/) {
+      if (dev ~ /^(espgt|vxplus|gre|greplus|wgtun)[0-9]+$/) {
         id=dev; sub(/^[a-z]+/,"",id)
         kind=dev; sub(/[0-9]+$/,"",kind)
         print 1,id,kind,NR,a[1],dev
@@ -425,15 +425,17 @@ ask_tunnel_type() {
   ui_option 2 "WireGuard  /  direct or over GRE"
   ui_option 3 "GRE Plus"
   ui_option 4 "ESP-in-UDP  /  IKEv2"
+  ui_option 5 "VXLAN Plus" "$C_GREEN"
   ui_option 00 "Back" "$C_DIM"
   echo
-  read -rp "Choose [1-4] (00=menu): " TUNNEL_TYPE_CHOICE
+  read -rp "Choose [1-5] (00=menu): " TUNNEL_TYPE_CHOICE
   if is_main_menu_token "$TUNNEL_TYPE_CHOICE"; then return_main_msg; return 99; fi
   case "$TUNNEL_TYPE_CHOICE" in
     1) SELECTED_TUNNEL_TYPE="gre" ;;
     2) SELECTED_TUNNEL_TYPE="wireguard" ;;
     3) SELECTED_TUNNEL_TYPE="greplus" ;;
     4) SELECTED_TUNNEL_TYPE=espudp ;;
+    5) SELECTED_TUNNEL_TYPE=vxplus ;;
     *) echo "Invalid tunnel type"; return 1 ;;
   esac
 }
@@ -2810,6 +2812,271 @@ enable_ip_forward() {
 # Unified tunnel inventory / professional menus
 # -----------------------------
 # ESP-in-UDP / strongSwan and XFRM
+# Lab 1.0 cleanup is intentionally separate from production inventory.
+lab_cleanup() {
+  validate_tunnel_id "${1:-}" && [[ ${2:-} == --apply || ${2:-} == --preview ]] || {
+    err_msg "Usage: --lab-clean ID --preview|--apply"; return 1; }
+  python3 -I - "$1" "$2" <<'PYLAB'
+from pathlib import Path
+import fcntl,ipaddress,json,os,re,shlex,subprocess,sys
+root=Path('/run/gre-tun-lab-v1')
+n=int(sys.argv[1])
+apply=sys.argv[2]=='--apply'
+def check(ok,msg):
+    if not ok: raise ValueError(msg)
+def cmd(*args):
+    return subprocess.check_output(list(map(str,args)),text=True,timeout=12)
+def links():
+    return {x['ifname']:x for x in json.loads(cmd('ip','-j','-d','link','show'))}
+def tagged(token):
+    out=[]
+    for line in cmd('iptables','-w','5','-S','INPUT').splitlines():
+        if token not in line: continue
+        a=shlex.split(line)
+        if a[:2]==['-A','INPUT'] and '--comment' in a and a[a.index('--comment')+1]==token and a[-2:]==['-j','ACCEPT']:
+            out.append(a[1:])
+    return out
+def one(dev,typ,kind,block):
+    path=root/(dev+'.json')
+    l=links().get(dev)
+    if not path.exists():
+        check(not l,'missing lab record; refusing unverified link')
+        print(dev,'already absent')
+        return
+    check(path.is_file() and not path.is_symlink() and path.stat().st_uid==0,'untrusted file')
+    d=json.loads(path.read_text())
+    t=d['token']
+    check(d['dev']==dev and d['typ']==typ and d['n']==n and re.fullmatch('gtlab-[0-9a-f]{20}',t),'invalid lab record')
+    check({d['src'],d['dst']}=={f'10.{block}.{n}.1',f'10.{block}.{n}.2'},'wrong subnet')
+    if l:
+        check(l.get('ifalias')==t and l.get('ifindex')==d['idx'] and l.get('linkinfo',{}).get('info_kind')==kind,'ownership mismatch')
+    found=False
+    if typ=='gue' and d.get('listener'):
+        p=d['port']; a=str(ipaddress.IPv4Address(d['local'])); b=str(ipaddress.IPv4Address(d['peer']))
+        check(1024<=p<=65535,'invalid port')
+        for line in cmd('ip','fou','show').splitlines():
+            args=line.split()
+            if args[:2]!=['port',str(p)] or 'gue' not in args: continue
+            if all(k in args and args[args.index(k)+1]==str(v) for k,v in [('local',a),('peer',b),('peer_port',p)]):
+                found=True
+                break
+    rules=tagged(t)
+    print(dev, 'link='+str(bool(l)), 'rules='+str(len(rules)), 'gue-socket='+str(found))
+    if not apply: return
+    if l:
+        current=links().get(dev,{})
+        check(current.get('ifindex')==d['idx'] and current.get('ifalias')==t,'link changed')
+        cmd('ip','link','del','dev',dev)
+    if found:
+        cmd('ip','fou','del','port',p,'gue','local',a,'peer',b,'peer_port',p)
+    for rule in rules: cmd('iptables','-w','5','-D',*rule)
+    check(dev not in links() and not tagged(t),'cleanup incomplete')
+    path.unlink()
+    print('[OK]',dev,'removed')
+if not root.exists():
+    sys.exit('No Lab 1.0 records; nothing changed.' if any(p+str(n) in links() for p in ('gtlg','gtli','gtlv')) else 0)
+if root.is_symlink() or root.stat().st_uid or root.stat().st_mode & 0o077: sys.exit('Unsafe lab directory')
+errors=0
+with (root/'lock').open('a') as lock:
+    fcntl.flock(lock,fcntl.LOCK_EX)
+    for prefix,typ,kind,block in [('gtlg','gue','gre',70),('gtli','ipip','ipip',80),('gtlv','vxlan','vxlan',60)]:
+        try: one(prefix+str(n),typ,kind,block)
+        except Exception as exc:
+            print('[WARN]',prefix+str(n),exc,file=sys.stderr)
+            errors+=1
+sys.exit(bool(errors))
+PYLAB
+}
+
+# VXLAN Plus uses its own service executable, VNI space, names and saved state.
+VX_DIR=/etc/gretun-vxplus
+VX_BIN=/usr/local/libexec/gretun-vxplus
+VX_UNIT=/etc/systemd/system/gretun-vxplus@.service
+vx_ids() {
+  local f n
+  for f in "$VX_DIR"/*.meta; do
+    [[ -f $f ]] || continue
+    n=${f##*/}; n=${n%.meta}
+    validate_tunnel_id "$n" || return 1
+    echo "$n"
+  done | sort -n
+}
+vx_read() {
+  validate_tunnel_id "$1" || return 1
+  read -r vx_local vx_peer vx_role vx_port vx_mtu vx_q vx_tag < "$VX_DIR/$1.meta" || return 1
+  validate_ipv4 "$vx_local" && validate_ipv4 "$vx_peer" && [[ $vx_local != "$vx_peer" && $vx_role == [12] ]] &&
+    validate_port "$vx_port" && valid_mtu "$vx_mtu" && [[ $vx_q == fq || $vx_q == fq_codel ]] &&
+    [[ $vx_tag =~ ^gtvx-[a-f0-9]{20}$ ]] || return 1
+  vx_src="10.60.$1.$vx_role"; vx_dst="10.60.$1.$((3-vx_role))"
+}
+vx_save() {
+  local tmp
+  tmp=$(mktemp "$VX_DIR/.vx.XXXXXXXX") || return 1
+  printf '%s %s %s %s %s %s %s\n' "$vx_local" "$vx_peer" "$vx_role" "$vx_port" "$vx_mtu" "$vx_q" "$vx_tag" > "$tmp" &&
+    mv "$tmp" "$VX_DIR/$1.meta" || { rm -f "$tmp"; return 1; }
+}
+vx_check() {
+  python3 -I - "$1" "$vx_local" "$vx_peer" "$vx_port" "$vx_tag" <<'PYVX'
+import ipaddress as ip, json,subprocess as sp,sys
+n,a,b,p,tag=sys.argv[1:]
+def net(*args):return json.loads(sp.check_output(['ip','-j',*args]))
+def stop(msg):sys.exit('VXLAN Plus: '+msg)
+dev='vxplus'+n
+sub=ip.ip_network('10.60.'+n+'.0/30')
+links={x['ifname']:x for x in net('-d','link','show')}
+if dev in links:stop(dev+' already exists')
+for x in links.values():
+    info=x.get('linkinfo',{})
+    if info.get('info_kind')=='vxlan':
+        cfg=info.get('info_data',{})
+        if str(cfg.get('id'))==str(760000+int(n)) or str(cfg.get('port'))==p:
+            stop('VNI or UDP port used by '+x['ifname']+'. Remove the matching lab link first.')
+addresses=net('-4','addr','show')
+assigned={}
+for x in addresses:
+    for item in x.get('addr_info',[]):
+        assigned[item['local']]=x['ifname']
+        if sub.overlaps(ip.ip_network(item['local']+'/'+str(item['prefixlen']),strict=False)):stop('subnet conflict on '+x['ifname'])
+if a not in assigned or b in assigned or ip.IPv4Address(b) in sub:stop('invalid endpoint pair')
+for row in net('-4','route','show','table','all'):
+    dst=row.get('dst','default')
+    if dst not in ('default','0.0.0.0/0') and sub.overlaps(ip.ip_network(dst,strict=False)): stop('route conflict '+dst)
+r=net('-4','route','get',b,'from',a)[0]
+uplink=r.get('dev')
+if uplink!=assigned[a] or links[uplink].get('linkinfo',{}).get('info_kind') in ('gre','ipip','vxlan','xfrm','wireguard','tun'):stop('select a direct uplink address')
+if int(p)<1024 or int(p)==4500 or sp.check_output(['ss','-H','-uan','sport','=',':'+p]).strip():stop('UDP port unavailable')
+print(uplink,min(1500,int(links[uplink]['mtu']))-50)
+PYVX
+}
+vx_owned() {
+  [[ -f /sys/class/net/$1/ifalias && $(cat "/sys/class/net/$1/ifalias") == "$vx_tag" ]]
+}
+vx_rules() {
+  local dev=$1
+  fw_rule "$dev" INPUT -p udp -s "$vx_peer" -d "$vx_local" --dport "$vx_port" &&
+  fw_rule "$dev" OUTPUT -p udp -s "$vx_local" -d "$vx_peer" --dport "$vx_port" &&
+  inner_rules "$dev" "$vx_dst"
+}
+vx_drop() (
+  local dev=vxplus$1
+  vx_read "$1" || exit 1
+  if ip link show dev "$dev" >/dev/null 2>&1; then
+    vx_owned "$dev" || { err_msg "Refusing foreign $dev"; exit 1; }
+    ip link del dev "$dev" || exit 1
+  fi
+  fw_remove "$dev"
+)
+vx_start() (
+  local n=$1 dev=vxplus$1 parent cap pair
+  vx_read "$n" || exit 1
+  exec 8>/run/gretun-vxplus.lock || exit 1
+  flock -w 20 8 || exit 1
+  if ip link show dev "$dev" >/dev/null 2>&1; then
+    vx_owned "$dev" || exit 1
+  else
+    pair=$(vx_check "$n") || exit 1
+    read -r parent cap <<< "$pair"
+    ((vx_mtu<=cap)) || { err_msg "Uplink MTU changed"; exit 1; }
+    ip link add name "$dev" alias "$vx_tag" type vxlan id "$((760000+n))" local "$vx_local" remote "$vx_peer" ttl 64 dev "$parent" dstport "$vx_port" nolearning || exit 1
+    ip addr add "$vx_src/30" dev "$dev" || { vx_drop "$n"; exit 1; }
+  fi
+  vx_owned "$dev" || exit 1
+  ip link set dev "$dev" mtu "$vx_mtu" txqueuelen 1024 up || exit 1
+  gp_queue "$dev" "$vx_q" || warn_msg "Kernel queue unchanged"
+  vx_rules "$dev" || exit 1
+  ip -4 route get "$vx_dst" from "$vx_src" | grep -F " dev $dev " >/dev/null || exit 1
+)
+vx_watch() {
+  local n=$1 dev=vxplus$1
+  vx_read "$n" || return 1
+  while sleep 20; do
+    if ! tunnel_iface_is_up "$dev"; then
+      vx_start "$n" || return 1
+    elif ! vx_owned "$dev"; then return 1
+    fi
+  done
+}
+vx_service() {
+  local INSTALL_BIN=$VX_BIN tmp
+  install_manager_binary || return 1
+  tmp=$(mktemp "$VX_UNIT.XXXXXXXX") || return 1
+  cat > "$tmp" <<UNIT
+[Unit]
+Description=GRE-TUN VXLAN Plus %i
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+[Service]
+Type=simple
+ExecStartPre=/bin/bash $VX_BIN --vx-start %i
+ExecStart=/bin/bash $VX_BIN --vx-watch %i
+ExecStopPost=/bin/bash $VX_BIN --vx-drop %i
+Restart=on-failure
+RestartSec=15
+[Install]
+WantedBy=multi-user.target
+UNIT
+  chmod 644 "$tmp" && mv "$tmp" "$VX_UNIT" && systemctl daemon-reload
+}
+vx_remove() (
+  local n=$1 svc=gretun-vxplus@$1.service
+  vx_read "$n" || exit 1
+  systemctl disable --now "$svc" || exit 1
+  vx_drop "$n" || exit 1
+  rm -f "$VX_DIR/$n.meta"
+)
+vx_config() (
+  local n=$1 svc=gretun-vxplus@$1.service dev=vxplus$1 fresh=1 pair parent cap choice mtu old_mtu old_q
+  for tool in ip ss tc iptables python3 systemctl; do command -v "$tool" >/dev/null || { err_msg "Missing $tool"; exit 1; }; done
+  warn_msg "VXLAN Plus is unencrypted. Use only with a trusted peer."
+  if [[ -f $VX_DIR/$n.meta ]]; then
+    vx_read "$n" || exit 1
+    fresh=0; old_mtu=$vx_mtu; old_q=$vx_q
+    echo "Update $dev | $vx_src -> $vx_dst | UDP $vx_port"
+    confirm_yes "Keep endpoints and update only $dev (may interrupt this link)?" || exit 99
+    if ip link show dev "$dev" >/dev/null 2>&1; then vx_owned "$dev" || exit 1; fi
+    local LOCAL_PUBLIC_IP=$vx_local REMOTE_PUBLIC_IP=$vx_peer
+    cap=$(gp_ceiling) || exit 1
+    cap=$((cap-22))
+  else
+    prompt_role || exit $?
+    prompt_local_tunnel_ip || exit $?
+    prompt_remote_public_ip || exit $?
+    vx_role=$ROLE; vx_local=$LOCAL_PUBLIC_IP; vx_peer=$REMOTE_PUBLIC_IP
+    read -rp "Same UDP port on BOTH peers [$((42000+n)), 00=back]: " vx_port || exit 99
+    [[ $vx_port != 00 ]] || exit 99
+    vx_port=${vx_port:-$((42000+n))}
+    validate_port "$vx_port" || { err_msg "Invalid UDP port"; exit 1; }
+    vx_tag=$(python3 -I -c 'import secrets;print("gtvx-"+secrets.token_hex(10))') || exit 1
+    pair=$(vx_check "$n") || exit 1
+    read -r parent cap <<< "$pair"
+  fi
+  (( cap>=1280 )) || { err_msg "Insufficient uplink MTU"; exit 1; }
+  read -rp "1 Throughput (fq) | 2 Low latency (FQ-CoDel) [1, 00=back]: " choice || exit 99
+  case ${choice:-1} in 1) vx_q=fq ;; 2) vx_q=fq_codel ;; *) exit 99 ;; esac
+  vx_mtu=$cap
+  if command -v ping >/dev/null && gp_probe "$vx_local" "$vx_peer" 64; then
+    if mtu=$(gp_search "$vx_local" "$vx_peer" "$cap" -22); then vx_mtu=$mtu; fi
+  fi
+  echo "MTU $vx_mtu | Queue $vx_q | UDP $vx_port"
+  mkdir -p "$VX_DIR" || exit 1
+  vx_service || exit 1
+  vx_save "$n" || exit 1
+  if ! systemctl enable "$svc" || ! systemctl restart "$svc"; then
+    journalctl -u "$svc" -n 10 --no-pager || true
+    if ((fresh)); then
+      systemctl disable --now "$svc" && vx_drop "$n" && rm -f "$VX_DIR/$n.meta"
+    else
+      vx_mtu=$old_mtu; vx_q=$old_q
+      vx_save "$n" && systemctl restart "$svc" || err_msg "Check $svc"
+    fi
+    exit 1
+  fi
+  vx_read "$n" || exit 1
+  ok_msg "$dev | $vx_src -> $vx_dst | UDP $vx_port"
+  echo "Use menu 4 to test connectivity after both sides are configured."
+)
+
 ESP_DIR=/etc/gretun-esp
 esp_ids() {
   local f n
@@ -3107,6 +3374,17 @@ build_tunnel_inventory() {
     else state=$(esp_status "$id" "$data"); fi
     INV_TYPE+=(espudp); INV_ID+=("$id"); INV_IFACE+=("espgt$id"); INV_LOCAL+=("$ep_src"); INV_TARGET+=("$ep_dst"); INV_LOCAL_PUBLIC+=("$ep_local"); INV_REMOTE_PUBLIC+=("$ep_peer"); INV_STATE+=("$state"); INV_DESC+=(ESP-in-UDP)
   done
+  local vx_local vx_peer vx_role vx_port vx_src vx_dst vx_mtu vx_tag vx_q
+  ids=$(vx_ids) || return 1
+  for id in $ids; do
+    vx_read "$id" || { err_msg "Invalid VXLAN Plus metadata: $id"; return 1; }
+    state=inactive
+    if tunnel_iface_is_up "vxplus$id" && vx_owned "vxplus$id"; then state=active; fi
+    INV_TYPE+=(vxplus); INV_ID+=("$id"); INV_IFACE+=("vxplus$id")
+    INV_LOCAL+=("$vx_src"); INV_TARGET+=("$vx_dst")
+    INV_LOCAL_PUBLIC+=("$vx_local"); INV_REMOTE_PUBLIC+=("$vx_peer")
+    INV_STATE+=("$state"); INV_DESC+=("VXLAN Plus")
+  done
   inventory_sort
 }
 # Reorder every field using one permutation. Selection always uses the view's row.
@@ -3185,6 +3463,7 @@ remove_inventory_item() {
   case "$type" in
     gre) gre_remove_one_tunnel "$id" ;;
     greplus) greplus_remove_one_tunnel "$id" ;;
+    vxplus) vx_remove "$id" ;;
     espudp) esp_remove "$id" ;;
     wireguard) wg_remove_one_tunnel "$id" ;;
   esac
@@ -3332,6 +3611,10 @@ menu_config_tunnel() (
   show_header "Create / Update Tunnel"
   ask_tunnel_type || return $?
   prompt_tunnel_id "Tunnel number [1-254, 00=back]: " || return $?
+  if [[ $SELECTED_TUNNEL_TYPE == vxplus ]]; then
+    run_maintenance_action vx_config "$TUNNEL_ID"
+    return $?
+  fi
   if [[ $SELECTED_TUNNEL_TYPE == espudp ]]; then
     for old in $(greplus_collect_ids); do
       if legacy_moi "$old"; then
@@ -3393,7 +3676,7 @@ remove_tun() {
   if is_main_menu_token "$selected"; then return_main_msg; return 99; fi
   if [[ $selected == ALL ]]; then
     echo
-    echo -e "${C_RED}${C_BOLD}WARNING:${C_RESET} this will remove ALL managed GRE, GRE Plus, ESP-in-UDP and WireGuard tunnels."
+    echo -e "${C_RED}${C_BOLD}WARNING:${C_RESET} this will remove ALL managed GRE, GRE Plus, VXLAN Plus, ESP-in-UDP and WireGuard tunnels."
     if ! confirm_yes "Are you sure?"; then
       echo "Cancelled."
       return
@@ -3406,6 +3689,7 @@ remove_tun() {
     while IFS= read -r id; do [ -n "$id" ] || continue; greplus_remove_one_tunnel "$id" || return 1; done <<< "$ids"
     ids="$(gre_collect_ids || true)"
     while IFS= read -r id; do [ -n "$id" ] || continue; gre_remove_one_tunnel "$id" || return 1; done <<< "$ids"
+    for id in $(vx_ids); do vx_remove "$id" || return 1; done
     for id in $(esp_ids); do esp_remove "$id" || return 1; done
     ok_msg "All tunnels removed."
     return
@@ -3432,7 +3716,7 @@ remove_tun() {
     return
   fi
   # Remove in dependency-safe order: WireGuard before its GRE transport.
-  for phase in wireguard greplus gre espudp; do
+  for phase in wireguard greplus gre espudp vxplus; do
     for idx in "${SELECTED_ROWS[@]}"; do
       i=$((idx - 1))
       if [ "${INV_TYPE[$i]}" = "$phase" ]; then
@@ -3575,7 +3859,17 @@ tunnel_speed_test_menu() {
   ensure_feature_dependencies "speed-test" "iperf3:iperf3" "timeout:coreutils" || return 1
   if iperf3 --help 2>&1 | grep -q -- '--connect-timeout'; then connect_options=(--connect-timeout 5000); fi
   echo "Keep the outside speed-test server running. These client tests stop automatically."
-  echo "TCP upload from Iran, 4 parallel streams, $duration seconds per tunnel."
+  local direction leg
+  local -a legs=() opts=()
+  read -rp "1 Iran -> Kharej | 2 Reverse | 3 Both [1, 00=back]: " direction || return 99
+  case ${direction:-1} in
+    1) legs=(upload) ;;
+    2) legs=(download) ;;
+    3) legs=(upload download) ;;
+    00) return 99 ;;
+    *) err_msg "Invalid direction"; return 1 ;;
+  esac
+  echo "TCP | 4 streams | $duration seconds per direction"
   saved_int="$(trap -p INT)"
   trap 'interrupted=1' INT
   for row in "${SELECTED_ROWS[@]}"; do
@@ -3595,7 +3889,13 @@ tunnel_speed_test_menu() {
     command=(iperf3 -4 -c "$target" -B "$local_ip" -p 5201 -t "$duration" -P 4 "${connect_options[@]}")
 
     rc=0
-    if loaded_test "$ifc" "$target" "$duration" "${command[@]}"; then :; else rc=$?; fi
+    for leg in "${legs[@]}"; do
+      opts=()
+      if [[ $leg == download ]]; then opts=(-R); echo "Kharej -> Iran"; else echo "Iran -> Kharej"; fi
+      if loaded_test "$ifc" "$target" "$duration" "${command[@]}" "${opts[@]}"; then :
+      else rc=$?; break; fi
+      if ((interrupted)); then break; fi
+    done
     completed=$((completed + 1))
     if [ "$interrupted" -eq 1 ] || [ "$rc" -eq 130 ]; then
       results+=("INTERRUPTED")
@@ -3692,7 +3992,7 @@ test_tunnels_menu() {
 reset_all_tunnels() {
   show_header "Reset all tunnels"
   build_tunnel_inventory && print_tunnel_inventory || return 1
-  echo "This will restart/recreate all saved normal GRE, GRE Plus, ESP-in-UDP and WireGuard tunnels from their saved configs."
+  echo "This will restart/recreate all saved normal GRE, GRE Plus, VXLAN Plus, ESP-in-UDP and WireGuard tunnels from their saved configs."
   echo "It will also re-enable their systemd services for boot."
   echo
   if ! confirm_yes "Continue with reset all tunnels?"; then
@@ -3771,6 +4071,9 @@ reset_all_tunnels() {
     fi
   done <<< "$ids"
   echo
+  for id in $(vx_ids); do
+    systemctl restart "gretun-vxplus@$id.service" || failed=$((failed+1))
+  done
   for id in $(esp_ids); do
     systemctl restart "gretun-esp@$id.service" || failed=$((failed+1))
   done
@@ -3796,6 +4099,7 @@ diagnostics_collect_current() {
       gre) svc="$(gre_service_name "$id")" ;;
       greplus) svc="$(greplus_service_name "$id")" ;;
       wireguard) svc="$(wg_service_name "$id")" ;;
+      vxplus) svc="gretun-vxplus@$id.service" ;;
       espudp) svc="gretun-esp@$id.service" ;;
       *) svc="" ;;
     esac
@@ -4746,6 +5050,10 @@ fw_inventory() (
       fi
     done
   done
+  for id in $(vx_ids); do
+    vx_read "$id" || return 1
+    echo "vxplus$id $vx_src $vx_dst $vx_local $vx_peer $vx_port" >> "$dir/links" || return 1
+  done
   for id in $(esp_ids); do
     esp_read "$id" || return 1
     echo "espgt$id $ep_src $ep_dst $ep_local $ep_peer" >> "$dir/links" || return 1
@@ -4824,12 +5132,16 @@ for p in sorted(ports,key=int):add(f'allow in proto tcp from {source} to any por
 peers={}
 for line in (work/'links').read_text().splitlines():
  iface,src,dst,*extra=line.split()
- if not re.fullmatch('(greplus|gre|wgtun|espgt)[0-9]+',iface):stop('invalid interface')
+ if not re.fullmatch('(greplus|gre|wgtun|espgt|vxplus)[0-9]+',iface):stop('invalid interface')
  src=ip(src);dst=ip(dst);peers[dst]=(iface,src)
  # Both addresses and the tunnel interface are mandatory. Put before private-network denies.
  add(f'allow out on {iface} from {src} to {dst}')
  add(f'allow in on {iface} from {dst} to {src}')
- if iface.startswith('espgt'):
+ if iface.startswith('vxplus'):
+  a,b,p=ip(extra[0]),ip(extra[1]),port(extra[2])
+  add(f'allow in proto udp from {b} to {a} port {p}')
+  add(f'allow out proto udp from {a} to {b} port {p}')
+ elif iface.startswith('espgt'):
   a,b=map(ip,extra)
   for p in (500,4500):
    add(f'allow in proto udp from {b} to {a} port {p}')
@@ -5012,6 +5324,14 @@ github_update() {
   exec /bin/bash "$INSTALL_BIN"
 }
 
+lab_menu() {
+  local n
+  read -rp "Lab ID (00=back): " n || return 99
+  [[ $n != 00 ]] || return 99
+  lab_cleanup "$n" --preview || return 1
+  confirm_yes "Remove only verified Lab links for ID $n?" || return 99
+  lab_cleanup "$n" --apply
+}
 show_menu() {
   show_header "Tunnels"
   ui_option 1 "Create or update" "$C_GREEN"
@@ -5026,11 +5346,12 @@ show_menu() {
   ui_option 8 "Performance and maintenance"
   ui_option 9 "Tunnel details"
   ui_option 10 "UFW and SSH"
+  ui_option 11 "Remove temporary Lab 1.0 links" "$C_DIM"
   echo
   ui_option 0 "Exit" "$C_DIM"
   echo
   printf '  %b88  Update from GitHub%b\n\n' "$C_DIM" "$C_RESET"
-  read -rp "Choose [0-10/88]: " CHOICE || exit 0
+  read -rp "Choose [0-11/88]: " CHOICE || exit 0
   case "$CHOICE" in
     1) ui_action menu_config_tunnel ;;
     2) ui_action run_maintenance_action remove_tun ;;
@@ -5042,6 +5363,7 @@ show_menu() {
     8) performance_menu || true ;;
     9) ui_action list_saved_tunnels ;;
     10) ui_action fw_menu ;;
+    11) ui_action lab_menu ;;
     88) ui_action github_update ;;
     00) return_main_msg ;;
     0) echo "Bye"; exit 0 ;;
@@ -5049,6 +5371,21 @@ show_menu() {
   esac
 }
 ### Script entry
+if [[ ${1:-} == --lab-clean ]]; then
+  ensure_root
+  lab_cleanup "${2:-}" "${3:---preview}"
+  exit $?
+fi
+if [[ ${1:-} == --vx-start || ${1:-} == --vx-watch || ${1:-} == --vx-drop ]]; then
+  ensure_root
+  validate_tunnel_id "${2:-}" || exit 1
+  case "$1" in
+    --vx-start) vx_start "$2" ;;
+    --vx-watch) vx_watch "$2" ;;
+    --vx-drop) vx_drop "$2" ;;
+  esac
+  exit $?
+fi
 if [[ ${1:-} == --esp-test ]]; then
   ensure_root
   validate_tunnel_id "${2:-}" || exit 1
@@ -5088,6 +5425,7 @@ if [[ ${1:-} == --check ]]; then
   for cmd in ip tc ping iptables iptables-restore flock python3 systemctl; do
     command -v "$cmd" >/dev/null || { err_msg "Missing $cmd"; rc=1; }
   done
+  for id in $(vx_ids); do (vx_read "$id") || { err_msg "Invalid vxplus$id"; rc=1; }; done
   for folder in "$GRE_CONFIG_DIR" "$GREPLUS_CONFIG_DIR" "$WG_META_DIR"; do
     for file in "$folder"/tunnel-*.conf; do
       [[ -e $file ]] || continue
