@@ -19,8 +19,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" && ( $0 == /dev/fd/* || $0 == /proc/*/fd/* ) && 
 fi
 #!/bin/bash
 set -euo pipefail
-# GRE-TUN 12.6.0 | English UI | local and streamed launch
-APP_VERSION="12.6.0"
+# GRE-TUN 12.6.2 | English UI | local and streamed launch
+APP_VERSION="12.6.2"
 GRE_CONFIG_DIR="/etc/gre-tunnels"
 GRE_LEGACY_CONF_FILE="/etc/gre-tunnel.conf"
 INSTALL_BIN="/usr/local/bin/gretun-manager.sh"
@@ -2809,85 +2809,6 @@ enable_ip_forward() {
   fi
 }
 # -----------------------------
-# Unified tunnel inventory / professional menus
-# -----------------------------
-# ESP-in-UDP / strongSwan and XFRM
-# Lab 1.0 cleanup is intentionally separate from production inventory.
-lab_cleanup() {
-  validate_tunnel_id "${1:-}" && [[ ${2:-} == --apply || ${2:-} == --preview ]] || {
-    err_msg "Usage: --lab-clean ID --preview|--apply"; return 1; }
-  python3 -I - "$1" "$2" <<'PYLAB'
-from pathlib import Path
-import fcntl,ipaddress,json,os,re,shlex,subprocess,sys
-root=Path('/run/gre-tun-lab-v1')
-n=int(sys.argv[1])
-apply=sys.argv[2]=='--apply'
-def check(ok,msg):
-    if not ok: raise ValueError(msg)
-def cmd(*args):
-    return subprocess.check_output(list(map(str,args)),text=True,timeout=12)
-def links():
-    return {x['ifname']:x for x in json.loads(cmd('ip','-j','-d','link','show'))}
-def tagged(token):
-    out=[]
-    for line in cmd('iptables','-w','5','-S','INPUT').splitlines():
-        if token not in line: continue
-        a=shlex.split(line)
-        if a[:2]==['-A','INPUT'] and '--comment' in a and a[a.index('--comment')+1]==token and a[-2:]==['-j','ACCEPT']:
-            out.append(a[1:])
-    return out
-def one(dev,typ,kind,block):
-    path=root/(dev+'.json')
-    l=links().get(dev)
-    if not path.exists():
-        check(not l,'missing lab record; refusing unverified link')
-        print(dev,'already absent')
-        return
-    check(path.is_file() and not path.is_symlink() and path.stat().st_uid==0,'untrusted file')
-    d=json.loads(path.read_text())
-    t=d['token']
-    check(d['dev']==dev and d['typ']==typ and d['n']==n and re.fullmatch('gtlab-[0-9a-f]{20}',t),'invalid lab record')
-    check({d['src'],d['dst']}=={f'10.{block}.{n}.1',f'10.{block}.{n}.2'},'wrong subnet')
-    if l:
-        check(l.get('ifalias')==t and l.get('ifindex')==d['idx'] and l.get('linkinfo',{}).get('info_kind')==kind,'ownership mismatch')
-    found=False
-    if typ=='gue' and d.get('listener'):
-        p=d['port']; a=str(ipaddress.IPv4Address(d['local'])); b=str(ipaddress.IPv4Address(d['peer']))
-        check(1024<=p<=65535,'invalid port')
-        for line in cmd('ip','fou','show').splitlines():
-            args=line.split()
-            if args[:2]!=['port',str(p)] or 'gue' not in args: continue
-            if all(k in args and args[args.index(k)+1]==str(v) for k,v in [('local',a),('peer',b),('peer_port',p)]):
-                found=True
-                break
-    rules=tagged(t)
-    print(dev, 'link='+str(bool(l)), 'rules='+str(len(rules)), 'gue-socket='+str(found))
-    if not apply: return
-    if l:
-        current=links().get(dev,{})
-        check(current.get('ifindex')==d['idx'] and current.get('ifalias')==t,'link changed')
-        cmd('ip','link','del','dev',dev)
-    if found:
-        cmd('ip','fou','del','port',p,'gue','local',a,'peer',b,'peer_port',p)
-    for rule in rules: cmd('iptables','-w','5','-D',*rule)
-    check(dev not in links() and not tagged(t),'cleanup incomplete')
-    path.unlink()
-    print('[OK]',dev,'removed')
-if not root.exists():
-    sys.exit('No Lab 1.0 records; nothing changed.' if any(p+str(n) in links() for p in ('gtlg','gtli','gtlv')) else 0)
-if root.is_symlink() or root.stat().st_uid or root.stat().st_mode & 0o077: sys.exit('Unsafe lab directory')
-errors=0
-with (root/'lock').open('a') as lock:
-    fcntl.flock(lock,fcntl.LOCK_EX)
-    for prefix,typ,kind,block in [('gtlg','gue','gre',70),('gtli','ipip','ipip',80),('gtlv','vxlan','vxlan',60)]:
-        try: one(prefix+str(n),typ,kind,block)
-        except Exception as exc:
-            print('[WARN]',prefix+str(n),exc,file=sys.stderr)
-            errors+=1
-sys.exit(bool(errors))
-PYLAB
-}
-
 # VXLAN Plus uses its own service executable, VNI space, names and saved state.
 VX_DIR=/etc/gretun-vxplus
 VX_BIN=/usr/local/libexec/gretun-vxplus
@@ -2930,7 +2851,7 @@ for x in links.values():
     if info.get('info_kind')=='vxlan':
         cfg=info.get('info_data',{})
         if str(cfg.get('id'))==str(760000+int(n)) or str(cfg.get('port'))==p:
-            stop('VNI or UDP port used by '+x['ifname']+'. Remove the matching lab link first.')
+            stop('VNI or UDP port used by '+x['ifname']+'. Check the selected ID and port.')
 addresses=net('-4','addr','show')
 assigned={}
 for x in addresses:
@@ -2978,6 +2899,9 @@ vx_start() (
     read -r parent cap <<< "$pair"
     ((vx_mtu<=cap)) || { err_msg "Uplink MTU changed"; exit 1; }
     ip link add name "$dev" alias "$vx_tag" type vxlan id "$((760000+n))" local "$vx_local" remote "$vx_peer" ttl 64 dev "$parent" dstport "$vx_port" nolearning || exit 1
+    if [[ -z $(cat "/sys/class/net/$dev/ifalias" 2>/dev/null) ]]; then
+      ip link set dev "$dev" alias "$vx_tag" || exit 1
+    fi
     ip addr add "$vx_src/30" dev "$dev" || { vx_drop "$n"; exit 1; }
   fi
   vx_owned "$dev" || exit 1
@@ -3077,6 +3001,8 @@ vx_config() (
   echo "Use menu 4 to test connectivity after both sides are configured."
 )
 
+
+# ESP-in-UDP / strongSwan and XFRM
 ESP_DIR=/etc/gretun-esp
 esp_ids() {
   local f n
@@ -5324,14 +5250,6 @@ github_update() {
   exec /bin/bash "$INSTALL_BIN"
 }
 
-lab_menu() {
-  local n
-  read -rp "Lab ID (00=back): " n || return 99
-  [[ $n != 00 ]] || return 99
-  lab_cleanup "$n" --preview || return 1
-  confirm_yes "Remove only verified Lab links for ID $n?" || return 99
-  lab_cleanup "$n" --apply
-}
 show_menu() {
   show_header "Tunnels"
   ui_option 1 "Create or update" "$C_GREEN"
@@ -5346,12 +5264,11 @@ show_menu() {
   ui_option 8 "Performance and maintenance"
   ui_option 9 "Tunnel details"
   ui_option 10 "UFW and SSH"
-  ui_option 11 "Remove temporary Lab 1.0 links" "$C_DIM"
   echo
   ui_option 0 "Exit" "$C_DIM"
   echo
   printf '  %b88  Update from GitHub%b\n\n' "$C_DIM" "$C_RESET"
-  read -rp "Choose [0-11/88]: " CHOICE || exit 0
+  read -rp "Choose [0-10/88]: " CHOICE || exit 0
   case "$CHOICE" in
     1) ui_action menu_config_tunnel ;;
     2) ui_action run_maintenance_action remove_tun ;;
@@ -5363,7 +5280,6 @@ show_menu() {
     8) performance_menu || true ;;
     9) ui_action list_saved_tunnels ;;
     10) ui_action fw_menu ;;
-    11) ui_action lab_menu ;;
     88) ui_action github_update ;;
     00) return_main_msg ;;
     0) echo "Bye"; exit 0 ;;
@@ -5371,11 +5287,6 @@ show_menu() {
   esac
 }
 ### Script entry
-if [[ ${1:-} == --lab-clean ]]; then
-  ensure_root
-  lab_cleanup "${2:-}" "${3:---preview}"
-  exit $?
-fi
 if [[ ${1:-} == --vx-start || ${1:-} == --vx-watch || ${1:-} == --vx-drop ]]; then
   ensure_root
   validate_tunnel_id "${2:-}" || exit 1
