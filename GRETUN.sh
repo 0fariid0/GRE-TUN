@@ -19,8 +19,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" && ( $0 == /dev/fd/* || $0 == /proc/*/fd/* ) && 
 fi
 #!/bin/bash
 set -euo pipefail
-# GRE-TUN 12.5.2 | English UI | local and streamed launch
-APP_VERSION="12.5.2"
+# GRE-TUN 12.5.3 | English UI | local and streamed launch
+APP_VERSION="12.5.3"
 GRE_CONFIG_DIR="/etc/gre-tunnels"
 GRE_LEGACY_CONF_FILE="/etc/gre-tunnel.conf"
 INSTALL_BIN="/usr/local/bin/gretun-manager.sh"
@@ -364,7 +364,9 @@ show_header() {
     HEADER_IP="$(detect_local_public_ip || true)"; HEADER_IP=${HEADER_IP:-UNKNOWN}; HEADER_AT=$SECONDS
   fi
   if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then clear 2>/dev/null || true; fi
-  printf '%bGRE-TUN  v%s%b    %s\n' "$C_CYAN$C_BOLD" "$APP_VERSION" "$C_RESET" "$HEADER_IP"
+  local display_ip="$HEADER_IP"
+  [[ $title != Ping ]] || display_ip=""
+  printf '%bGRE-TUN  v%s%b    %s\n' "$C_CYAN$C_BOLD" "$APP_VERSION" "$C_RESET" "$display_ip"
   ui_line
   printf '%b%s%b\n\n' "$C_BOLD" "$title" "$C_RESET"
 }
@@ -3127,38 +3129,54 @@ inventory_sort() {
   done
 }
 print_tunnel_inventory() {
-  local i type color state src dst width
+  local mode=${1:-full} width i col type state color text used=0 gap=2
+  local -a labels=(Row ID Type Interface Local-Pub Remote-Pub Local-Tun Remote-Tun State)
+  local -a sizes=() values=() columns=() priority=(0 1 2 7 5 8 3 6 4)
+  local -A cells=() show=()
   (( ${#INV_ID[@]} )) || { warn_msg "No saved tunnels."; return 1; }
   width=$(ui_width)
-  if (( width >= 77 )); then
-    printf '%3s %3s  %-10s %-11s %-15s %-15s %s\n' Row ID Type Interface Local-IP Peer-IP State
-  elif (( width >= 48 )); then
-    printf '%3s %3s  %-10s %-15s %s\n' Row ID Type Peer-IP State
-  fi
-  ui_line
+  if [[ $mode == ping ]]; then priority=(0 7 5 1 2 8); fi
+  if (( width < 78 )); then gap=1; fi
+  for col in "${!labels[@]}"; do sizes[col]=${#labels[col]}; done
   for i in "${!INV_ID[@]}"; do
     type=${INV_TYPE[i]}
     [[ ${INV_DESC[i]} != MOI-old ]] || type=MOI-old
-    state=${INV_STATE[i]}
-    src=${INV_LOCAL[i]%%/*}; dst=${INV_TARGET[i]%%/*}
-    case "$state" in active) color=$C_GREEN ;; inactive|no-link|sa-error) color=$C_RED ;; *) color=$C_YELLOW ;; esac
-    if (( width >= 77 )); then
-      printf '%3d %3s  %-10s %-11s %-15s %-15s %b%s%b\n' "$((i+1))" "${INV_ID[i]}" "$type" "${INV_IFACE[i]}" "${src:--}" "${dst:--}" "$color" "$state" "$C_RESET"
-    elif (( width >= 48 )); then
-      printf '%3d %3s  %-10s %-15s %b%s%b\n' "$((i+1))" "${INV_ID[i]}" "$type" "${dst:--}" "$color" "$state" "$C_RESET"
-    else
-      printf '#%s  %s  ID %s  %b%s%b\n' "$((i+1))" "$type" "${INV_ID[i]}" "$color" "$state" "$C_RESET"
-      printf '  %s -> %s\n' "${src:--}" "${dst:--}"
+    values=("$((i+1))" "${INV_ID[i]}" "$type" "${INV_IFACE[i]}" "${INV_LOCAL_PUBLIC[i]}" "${INV_REMOTE_PUBLIC[i]}" "${INV_LOCAL[i]%%/*}" "${INV_TARGET[i]%%/*}" "${INV_STATE[i]}")
+    for col in "${!values[@]}"; do
+      text=${values[col]:--}
+      cells[$i,$col]=$text
+      if (( ${#text} > sizes[col] )); then sizes[col]=${#text}; fi
+    done
+  done
+  for col in "${priority[@]}"; do
+    if (( used + sizes[col] <= width || col == 0 || col == 7 )); then
+      show[$col]=1
+      used=$((used + sizes[col] + gap))
     fi
-    if [[ ${1:-} == full ]]; then
-      printf '     Public  %s -> %s\n' "${INV_LOCAL_PUBLIC[i]:--}" "${INV_REMOTE_PUBLIC[i]:--}"
-      if (( width < 77 )); then printf '     %s  %s -> %s\n' "${INV_IFACE[i]}" "${src:--}" "${dst:--}"; fi
-    fi
+  done
+  for col in "${!labels[@]}"; do
+    if [[ -n ${show[$col]:-} ]]; then columns+=("$col"); fi
+  done
+  for ((i=-1; i<${#INV_ID[@]}; i++)); do
+    for col in "${columns[@]}"; do
+      color=""
+      if (( i < 0 )); then
+        text=${labels[col]}; color=$C_BOLD
+      else
+        text=${cells[$i,$col]}
+        if (( col == 8 )); then
+          case "$text" in active) color=$C_GREEN ;; inactive|no-link|sa-error) color=$C_RED ;; *) color=$C_YELLOW ;; esac
+        fi
+      fi
+      if (( col != 0 )); then printf '%*s' "$gap" ''; fi
+      if (( col < 2 )); then printf '%b%*s%b' "$color" "${sizes[col]}" "$text" "$C_RESET"
+      else printf '%b%-*s%b' "$color" "${sizes[col]}" "$text" "$C_RESET"; fi
+    done
+    echo
+    if (( i == -1 )); then ui_line; fi
   done
   ui_line
 }
-
-
 remove_inventory_item() {
   local index="$1"
   local i=$((index - 1))
@@ -3646,13 +3664,14 @@ ping_inventory_item() {
     if [[ " $route " != *" dev $dev "* ]]; then err_msg "Wrong route (see 7 > 7)"; return 1; fi
     bind="$src"
   fi
-  LC_ALL=C ping -4 -n -I "$bind" -c 4 -W 2 "$dst" || return 1
+  LC_ALL=C ping -4 -n -I "$bind" -c 4 -W 2 "$dst" |
+    sed -u -E '1s/^(PING [^ ]+ \([^)]+\)) from [^:]+: /\1: /' || return 1
 }
 test_tunnels_menu() {
   local selected row ok=0 failed=0 skipped=0
   local -a SELECTED_ROWS=()
   show_header "Ping"
-  build_tunnel_inventory && print_tunnel_inventory || return 1
+  build_tunnel_inventory && print_tunnel_inventory ping || return 1
   echo "4 packets   |   0 All   |   00 Back"
   read -rp "Rows (example 1,3): " selected || return 99
   [[ $selected != 00 ]] || return 99
