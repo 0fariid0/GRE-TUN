@@ -19,8 +19,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" && ( $0 == /dev/fd/* || $0 == /proc/*/fd/* ) && 
 fi
 #!/bin/bash
 set -euo pipefail
-# GRE-TUN 12.6.2 | English UI | local and streamed launch
-APP_VERSION="12.6.2"
+# GRE-TUN 12.7.0 | English UI | local and streamed launch
+APP_VERSION="12.7.0"
 GRE_CONFIG_DIR="/etc/gre-tunnels"
 GRE_LEGACY_CONF_FILE="/etc/gre-tunnel.conf"
 INSTALL_BIN="/usr/local/bin/gretun-manager.sh"
@@ -98,6 +98,27 @@ if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-dumb} != dumb ]]; then
 else
   C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_BLUE=''; C_MAGENTA=''; C_CYAN=''; C_WHITE=''
 fi
+if [[ -n $C_RESET ]]; then
+  C_BLUE='\033[94m'
+  if [[ $TERM == *256color* || ${COLORTERM:-} == truecolor ]]; then
+    C_BLUE='\033[38;5;111m'
+    C_MAGENTA='\033[38;5;177m'
+    C_CYAN='\033[38;5;81m'
+    C_GREEN='\033[38;5;78m'
+    C_RED='\033[38;5;203m'
+    C_YELLOW='\033[38;5;221m'
+    C_WHITE='\033[38;5;253m'
+  fi
+fi
+ui_read() {
+  local __prompt __ink=$C_CYAN
+  case $1 in
+    *[Rr]emove*|*[Dd]elete*|*'Are you sure?'*) __ink=$C_RED ;;
+    'Enter to return'*) __ink=$C_DIM ;;
+  esac
+  printf -v __prompt '%b%s%b' "$__ink" "$1" "$C_RESET"
+  read -rp "$__prompt" "$2"
+}
 ok_msg() { echo -e "${C_GREEN}[OK]${C_RESET} $*"; }
 warn_msg() { echo -e "${C_YELLOW}[WARN]${C_RESET} $*"; }
 err_msg() { echo -e "${C_RED}[ERR]${C_RESET} $*"; }
@@ -314,11 +335,11 @@ prompt_local_tunnel_ip() {
 
   echo
   if [ -n "$default_ip" ]; then
-    read -rp "$prompt_label [$default_ip] (00=menu): " input
+    ui_read "$prompt_label [$default_ip] (00=menu): " input
     if is_main_menu_token "$input"; then return_main_msg; return 99; fi
     input="${input:-$default_ip}"
   else
-    read -rp "$prompt_label (00=menu): " input
+    ui_read "$prompt_label (00=menu): " input
     if is_main_menu_token "$input"; then return_main_msg; return 99; fi
   fi
   if ! validate_ipv4 "$input"; then
@@ -331,11 +352,11 @@ prompt_remote_public_ip() {
   local default_ip="${1:-}"
   local input
   if [ -n "$default_ip" ]; then
-    read -rp "Enter REMOTE server Public IPv4 [$default_ip] (00=menu): " input
+    ui_read "Enter REMOTE server Public IPv4 [$default_ip] (00=menu): " input
     if is_main_menu_token "$input"; then return_main_msg; return 99; fi
     REMOTE_PUBLIC_IP="${input:-$default_ip}"
   else
-    read -rp "Enter REMOTE server Public IPv4 (00=menu): " REMOTE_PUBLIC_IP
+    ui_read "Enter REMOTE server Public IPv4 (00=menu): " REMOTE_PUBLIC_IP
     if is_main_menu_token "$REMOTE_PUBLIC_IP"; then return_main_msg; return 99; fi
   fi
   if ! validate_ipv4 "$REMOTE_PUBLIC_IP"; then
@@ -368,13 +389,15 @@ show_header() {
   [[ $title != Ping ]] || display_ip=""
   printf '%bGRE-TUN  v%s%b    %s\n' "$C_CYAN$C_BOLD" "$APP_VERSION" "$C_RESET" "$display_ip"
   ui_line
-  printf '%b%s%b\n\n' "$C_BOLD" "$title" "$C_RESET"
+  printf '%b%s%b\n\n' "$C_BOLD$C_BLUE" "$title" "$C_RESET"
 }
 ui_option() {
-  printf '  %b%2s%b  %s\n' "${3:-$C_CYAN}" "$1" "$C_RESET" "$2"
+  local ink=${3:-$C_CYAN} text=$C_WHITE
+  if [[ $ink == "$C_RED" || $ink == "$C_DIM" ]]; then text=$ink; fi
+  printf '  %b%4s%b  %b%s%b\n' "$ink" "[$1]" "$C_RESET" "$text" "$2" "$C_RESET"
 }
 ui_group() {
-  printf '\n%b%s%b\n' "$C_DIM" "$1" "$C_RESET"
+  printf '\n%b%s%b\n' "$C_BOLD$C_BLUE" "$1" "$C_RESET"
 }
 ui_action() {
   local rc=0
@@ -384,7 +407,7 @@ ui_action() {
 }
 pause() {
   printf '\n'
-  read -rp "Enter to return... " _ || exit 0
+  ui_read "Enter to return... " _ || exit 0
 }
 
 
@@ -400,7 +423,7 @@ validate_port() {
 }
 prompt_tunnel_id() {
   local prompt="${1:-Enter tunnel number [1-254]: }"
-  read -rp "$prompt" TUNNEL_ID
+  ui_read "$prompt" TUNNEL_ID
   if is_main_menu_token "$TUNNEL_ID"; then return_main_msg; return 99; fi
   if ! validate_tunnel_id "$TUNNEL_ID"; then
     echo "Invalid tunnel number. Use a number from 1 to 254."
@@ -413,7 +436,7 @@ prompt_role() {
   ui_option 1 "Iran"
   ui_option 2 "Kharej"
   echo
-  read -rp "Select server role [1-2] (00=menu): " ROLE
+  ui_read "Select server role [1-2] (00=menu): " ROLE
   if is_main_menu_token "$ROLE"; then return_main_msg; return 99; fi
   if [[ "$ROLE" != "1" && "$ROLE" != "2" ]]; then
     echo "Invalid selection"
@@ -421,14 +444,14 @@ prompt_role() {
   fi
 }
 ask_tunnel_type() {
-  ui_option 1 "GRE"
-  ui_option 2 "WireGuard  /  direct or over GRE"
-  ui_option 3 "GRE Plus"
-  ui_option 4 "ESP-in-UDP  /  IKEv2"
-  ui_option 5 "VXLAN Plus" "$C_GREEN"
+  ui_option 1 "GRE" "$C_WHITE"
+  ui_option 2 "WireGuard  /  direct or over GRE" "$C_GREEN"
+  ui_option 3 "GRE Plus" "$C_BLUE"
+  ui_option 4 "ESP-in-UDP  /  IKEv2" "$C_MAGENTA"
+  ui_option 5 "VXLAN Plus" "$C_CYAN"
   ui_option 00 "Back" "$C_DIM"
   echo
-  read -rp "Choose [1-5] (00=menu): " TUNNEL_TYPE_CHOICE
+  ui_read "Choose [1-5] (00=menu): " TUNNEL_TYPE_CHOICE
   if is_main_menu_token "$TUNNEL_TYPE_CHOICE"; then return_main_msg; return 99; fi
   case "$TUNNEL_TYPE_CHOICE" in
     1) SELECTED_TUNNEL_TYPE="gre" ;;
@@ -442,7 +465,7 @@ ask_tunnel_type() {
 confirm_yes() {
   local prompt="$1"
   local answer
-  read -rp "$prompt [y/N] (00=menu): " answer
+  ui_read "$prompt [y/N] (00=menu): " answer
   if is_main_menu_token "$answer"; then return_main_msg; return 99; fi
   case "$answer" in
     [Yy]*) return 0 ;;
@@ -452,7 +475,7 @@ confirm_yes() {
 confirm_default_yes() {
   local prompt="$1"
   local answer
-  read -rp "$prompt [Y/n] (00=menu): " answer
+  ui_read "$prompt [Y/n] (00=menu): " answer
   if is_main_menu_token "$answer"; then return_main_msg; return 99; fi
   case "$answer" in
     [Nn]*) return 1 ;;
@@ -1240,7 +1263,7 @@ gre_menu_config_tunnel() {
   prompt_remote_public_ip "$existing_remote_ip" || return
   echo
   local mtu_input
-  read -rp "GRE MTU [Enter=${GRE_MTU:-1390}, 00=back]: " mtu_input || return 99
+  ui_read "GRE MTU [Enter=${GRE_MTU:-1390}, 00=back]: " mtu_input || return 99
   [[ $mtu_input != 00 ]] || return 99
   GRE_MTU="${mtu_input:-${GRE_MTU:-1390}}"
   valid_mtu "$GRE_MTU" || return 1
@@ -2057,7 +2080,7 @@ wg_create_tunnel() {
   if [ "$interactive" -eq 1 ] && [ -z "$REMOTE_WG_PUBLIC_KEY" ]; then
     echo "Paste the OTHER server public key here."
     echo "If you do not have it yet, press Enter; this tunnel will be saved as pending."
-    read -rp "REMOTE WireGuard public key (00=menu): " REMOTE_WG_PUBLIC_KEY
+    ui_read "REMOTE WireGuard public key (00=menu): " REMOTE_WG_PUBLIC_KEY
     if is_main_menu_token "$REMOTE_WG_PUBLIC_KEY"; then return_main_msg; return 99; fi
     REMOTE_WG_PUBLIC_KEY="$(normalize_wg_public_key "$REMOTE_WG_PUBLIC_KEY")"
     echo
@@ -2161,7 +2184,7 @@ wg_choose_auto_endpoint() {
       if ((gre_up)); then default=gre; elif ((plus_up)); then default=greplus; fi
     fi
     echo "Transport: 1) Public  2) gre$id (up=$gre_up)  3) greplus$id (up=$plus_up)"
-    read -rp "Transport [Enter=$default, 00=back]: " choice || return 99
+    ui_read "Transport [Enter=$default, 00=back]: " choice || return 99
     case "${choice:-$default}" in
       00) return 99 ;;
       public|1) return 0 ;;
@@ -2175,7 +2198,7 @@ wg_choose_auto_endpoint() {
   if [[ $interactive == 1 ]]; then
     local previous="$id" selected_id
     if [[ $selected == "${saved_mode:-}" && ${saved_transport:-} =~ ^(greplus|gre)([0-9]+)$ ]]; then previous="${BASH_REMATCH[2]}"; fi
-    read -rp "$selected transport ID [Enter=$previous, 00=back]: " selected_id || return 99
+    ui_read "$selected transport ID [Enter=$previous, 00=back]: " selected_id || return 99
     [[ $selected_id != 00 ]] || return 99
     id="${selected_id:-$previous}"
     validate_tunnel_id "$id" || { err_msg "Invalid transport number"; return 1; }
@@ -2223,7 +2246,7 @@ wg_select_local_port() {
 wg_prompt_remote_port() {
   local default_port="${1:-$(wg_default_port "$TUNNEL_ID")}" input
   echo "Use the ListenPort shown on the OTHER server (it may differ from this server)."
-  read -rp "REMOTE WireGuard UDP port [$default_port] (00=menu): " input || return 99
+  ui_read "REMOTE WireGuard UDP port [$default_port] (00=menu): " input || return 99
   if is_main_menu_token "$input"; then return_main_msg; return 99; fi
   input="${input:-$default_port}"
   validate_port "$input" || { err_msg "Invalid remote UDP port."; return 1; }
@@ -2418,7 +2441,7 @@ wg_menu_config_tunnel() {
     echo "Saved remote peer key found."
     echo "Press Enter to keep it, paste a new peer public key to replace it, or type CLEAR to reset this tunnel to pending."
     local peer_key_input
-    read -rp "REMOTE WireGuard public key [keep/CLEAR/new] (00=menu): " peer_key_input || return 99
+    ui_read "REMOTE WireGuard public key [keep/CLEAR/new] (00=menu): " peer_key_input || return 99
     if is_main_menu_token "$peer_key_input"; then return_main_msg; return 99; fi
     if [ "${peer_key_input^^}" = "CLEAR" ]; then
       REMOTE_WG_PUBLIC_KEY=""
@@ -2431,7 +2454,7 @@ wg_menu_config_tunnel() {
   if [ -z "$REMOTE_WG_PUBLIC_KEY" ]; then
     wg_generate_keys "$TUNNEL_ID" || return 1
     echo "Local WireGuard public key: $(cat "$(wg_public_key_file "$TUNNEL_ID")")"
-    read -rp "REMOTE WireGuard public key (Enter=pending, 00=menu): " REMOTE_WG_PUBLIC_KEY || return 99
+    ui_read "REMOTE WireGuard public key (Enter=pending, 00=menu): " REMOTE_WG_PUBLIC_KEY || return 99
     if is_main_menu_token "$REMOTE_WG_PUBLIC_KEY"; then return_main_msg; return 99; fi
     REMOTE_WG_PUBLIC_KEY="$(normalize_wg_public_key "$REMOTE_WG_PUBLIC_KEY")"
   fi
@@ -2967,7 +2990,7 @@ vx_config() (
     prompt_local_tunnel_ip || exit $?
     prompt_remote_public_ip || exit $?
     vx_role=$ROLE; vx_local=$LOCAL_PUBLIC_IP; vx_peer=$REMOTE_PUBLIC_IP
-    read -rp "Same UDP port on BOTH peers [$((42000+n)), 00=back]: " vx_port || exit 99
+    ui_read "Same UDP port on BOTH peers [$((42000+n)), 00=back]: " vx_port || exit 99
     [[ $vx_port != 00 ]] || exit 99
     vx_port=${vx_port:-$((42000+n))}
     validate_port "$vx_port" || { err_msg "Invalid UDP port"; exit 1; }
@@ -2976,7 +2999,7 @@ vx_config() (
     read -r parent cap <<< "$pair"
   fi
   (( cap>=1280 )) || { err_msg "Insufficient uplink MTU"; exit 1; }
-  read -rp "1 Throughput (fq) | 2 Low latency (FQ-CoDel) [1, 00=back]: " choice || exit 99
+  ui_read "1 Throughput (fq) | 2 Low latency (FQ-CoDel) [1, 00=back]: " choice || exit 99
   case ${choice:-1} in 1) vx_q=fq ;; 2) vx_q=fq_codel ;; *) exit 99 ;; esac
   vx_mtu=$cap
   if command -v ping >/dev/null && gp_probe "$vx_local" "$vx_peer" 64; then
@@ -3027,7 +3050,7 @@ esp_diagnostics_menu() {
   local row idx
   show_header "ESP-in-UDP diagnostics"
   build_tunnel_inventory && print_tunnel_inventory || return 1
-  read -rp "ESP row (00=back): " row || return 99
+  ui_read "ESP row (00=back): " row || return 99
   [[ $row != 00 ]] || return 99
   [[ $row =~ ^[1-9][0-9]{0,4}$ ]] && ((row <= ${#INV_ID[@]})) || { err_msg "Invalid row"; return 1; }
   idx=$((row-1))
@@ -3146,7 +3169,7 @@ esp_pair() {
     ep_key=$(python3 -c 'import secrets; print(secrets.token_hex(32))') || return 1
     echo "Private pairing key (copy to Kharej only): $ep_key"
   else
-    read -rp "Paste 64 hex characters from Iran: " ep_key || return 1
+    ui_read "Paste 64 hex characters from Iran: " ep_key || return 1
   fi
   [[ $ep_key =~ ^[0-9a-fA-F]{64}$ ]] || { err_msg "Invalid key"; return 1; }
   if [[ $1 == 2 ]]; then ok_msg "Accepted 64 hex characters."; fi
@@ -3167,7 +3190,7 @@ esp_install() (
     echo "$ep_src -> $ep_dst | ESP-in-UDP $n"
     ui_option 1 "Repair and keep key"
     ui_option 2 "Replace key on both servers" "$C_YELLOW"
-    read -rp "Choose [1/2, 00=back]: " choice || return 99
+    ui_read "Choose [1/2, 00=back]: " choice || return 99
     case "$choice" in
       1) ep_key=$(awk '$1=="secret" && $2=="=" {print substr($3,3)}' "$cfg") || return 1
          [[ $ep_key =~ ^[0-9a-fA-F]{64}$ ]] || { err_msg "Invalid saved key"; return 1; } ;;
@@ -3320,8 +3343,12 @@ inventory_sort() {
   (( ${#INV_ID[@]} > 1 )) || return 0
   order_text=$(
     for i in "${!INV_ID[@]}"; do
-      printf '%s %s %s\n' "${INV_ID[i]}" "${INV_TYPE[i]}" "$i"
-    done | LC_ALL=C sort -k1,1n -k2,2 -k3,3n | cut -d' ' -f3
+      printf '%s %s %s %s\n' "${INV_ID[i]}" "${INV_TYPE[i]}" "$i" "${INV_REMOTE_PUBLIC[i]:--}"
+    done | LC_ALL=C sort -k1,1n -k2,2 -k3,3n |
+      awk '{peer=$4; if(peer=="-" || peer=="") peer="unknown-" $3
+            if(!(peer in rank)) rank[peer]=++groups
+            print rank[peer], NR, $3}' |
+      sort -k1,1n -k2,2n | cut -d' ' -f3
   ) || return 1
   mapfile -t order <<< "$order_text"
   (( ${#order[@]} == ${#INV_ID[@]} )) || return 1
@@ -3333,51 +3360,57 @@ inventory_sort() {
   done
 }
 print_tunnel_inventory() {
-  local mode=${1:-full} width i col type state color text used=0 gap=2
-  local -a labels=(Row ID Type Interface Local-Pub Remote-Pub Local-Tun Remote-Tun State)
-  local -a sizes=() values=() columns=() priority=(0 1 2 7 5 8 3 6 4)
-  local -A cells=() show=()
+  local mode=${1:-full} width i row peer last='' label tint state ink n=0 src dst
+  local -a rows=()
   (( ${#INV_ID[@]} )) || { warn_msg "No saved tunnels."; return 1; }
+  if (( $# )); then shift; fi
+  rows=("$@")
+  if (( ! ${#rows[@]} )); then
+    for i in "${!INV_ID[@]}"; do rows+=("$((i+1))"); done
+  fi
   width=$(ui_width)
-  if [[ $mode == ping ]]; then priority=(0 7 5 1 2 8); fi
-  if (( width < 78 )); then gap=1; fi
-  for col in "${!labels[@]}"; do sizes[col]=${#labels[col]}; done
-  for i in "${!INV_ID[@]}"; do
-    type=${INV_TYPE[i]}
-    [[ ${INV_DESC[i]} != MOI-old ]] || type=MOI-old
-    values=("$((i+1))" "${INV_ID[i]}" "$type" "${INV_IFACE[i]}" "${INV_LOCAL_PUBLIC[i]}" "${INV_REMOTE_PUBLIC[i]}" "${INV_LOCAL[i]%%/*}" "${INV_TARGET[i]%%/*}" "${INV_STATE[i]}")
-    for col in "${!values[@]}"; do
-      text=${values[col]:--}
-      cells[$i,$col]=$text
-      if (( ${#text} > sizes[col] )); then sizes[col]=${#text}; fi
-    done
-  done
-  for col in "${priority[@]}"; do
-    if (( used + sizes[col] <= width || col == 0 || col == 7 )); then
-      show[$col]=1
-      used=$((used + sizes[col] + gap))
+  printf '%b[Row]%b  Select    %b#ID  Tunnel ID%b\n' "$C_BOLD$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+  for row in "${rows[@]}"; do
+    i=$((row-1))
+    peer=${INV_REMOTE_PUBLIC[i]:--}
+    if [[ $peer != "$last" || $peer == - ]]; then
+      [[ $peer != - ]] || peer="Unknown peer (${INV_IFACE[i]})"
+      printf '\n%bRemote  %b%s%b\n' "$C_CYAN" "$C_BOLD" "$peer" "$C_RESET"
+      last=$peer
     fi
-  done
-  for col in "${!labels[@]}"; do
-    if [[ -n ${show[$col]:-} ]]; then columns+=("$col"); fi
-  done
-  for ((i=-1; i<${#INV_ID[@]}; i++)); do
-    for col in "${columns[@]}"; do
-      color=""
-      if (( i < 0 )); then
-        text=${labels[col]}; color=$C_BOLD
-      else
-        text=${cells[$i,$col]}
-        if (( col == 8 )); then
-          case "$text" in active) color=$C_GREEN ;; inactive|no-link|sa-error) color=$C_RED ;; *) color=$C_YELLOW ;; esac
-        fi
+    case ${INV_TYPE[i]} in
+      gre) label=GRE; tint=$C_WHITE ;;
+      greplus) label='GRE Plus'; tint=$C_BLUE ;;
+      espudp) label=ESP-UDP; tint=$C_MAGENTA ;;
+      vxplus) label='VX Plus'; tint=$C_CYAN ;;
+      wireguard) label=WireGuard; tint=$C_GREEN ;;
+      *) label=${INV_TYPE[i]}; tint=$C_WHITE ;;
+    esac
+    if [[ ${INV_DESC[i]} == MOI-old ]]; then label=MOI-old; tint=$C_YELLOW; fi
+    state=${INV_STATE[i]^^}
+    # Speed test results follow the selected rows, including skipped tests.
+    if [[ $mode == speed ]]; then state=${results[n]:-NOT-RUN}; fi
+    n=$((n+1))
+    case $state in
+      ACTIVE) state=UP; ink=$C_GREEN ;;
+      INACTIVE) state=DOWN; ink=$C_RED ;;
+      OK) ink=$C_GREEN ;;
+      NO-LINK|SA-ERROR|FAILED*) ink=$C_RED ;;
+      *) ink=$C_YELLOW ;;
+    esac
+    src=${INV_LOCAL[i]%%/*}; dst=${INV_TARGET[i]%%/*}
+    if ((width < 54)); then
+      printf '%b[%s]%b %b%s%b %b#%s%b %s ' "$C_BOLD$C_YELLOW" "$row" "$C_RESET" "$tint" "$label" "$C_RESET" "$C_DIM" "${INV_ID[i]}" "$C_RESET" "${dst:--}"
+    else
+      printf '%b%-6s%b%b%-10s%b%b%-5s%b' "$C_BOLD$C_YELLOW" "[$row]" "$C_RESET" "$tint" "$label" "$C_RESET" "$C_DIM" "#${INV_ID[i]}" "$C_RESET"
+      if [[ $mode != ping ]]; then
+        if ((width >= 110)); then printf '%b%-16s%b' "$C_DIM" "${INV_LOCAL_PUBLIC[i]:--}" "$C_RESET"; fi
+        if ((width >= 94)); then printf '%-16s' "${INV_IFACE[i]}"; fi
+        if ((width >= 71)); then printf '%b%15s -> %b' "$C_DIM" "${src:--}" "$C_RESET"; fi
       fi
-      if (( col != 0 )); then printf '%*s' "$gap" ''; fi
-      if (( col < 2 )); then printf '%b%*s%b' "$color" "${sizes[col]}" "$text" "$C_RESET"
-      else printf '%b%-*s%b' "$color" "${sizes[col]}" "$text" "$C_RESET"; fi
-    done
-    echo
-    if (( i == -1 )); then ui_line; fi
+      printf '%-16s' "${dst:--}"
+    fi
+    printf '%b%s%b\n' "$ink" "$state" "$C_RESET"
   done
   ui_line
 }
@@ -3564,13 +3597,13 @@ menu_config_tunnel() (
     ui_option 1 "Update and keep role and IPs"
     ui_option 2 "Recreate (interrupts traffic)" "$C_YELLOW"
     [[ $type != wireguard ]] || ui_option 3 "Edit peer or complete pending setup"
-    read -rp "Choose [00=back]: " choice || return 99
+    ui_read "Choose [00=back]: " choice || return 99
     case "$choice" in
       1)
         if [[ $type == greplus ]]; then
           echo "1) Low latency (FQ-CoDel)   2) Throughput (fq)   3) Keep current queue"
           echo "Changing queue can drop queued packets. MTU will be tested automatically."
-          read -rp "Profile [Enter=1, 00=back]: " policy || return 99
+          ui_read "Profile [Enter=1, 00=back]: " policy || return 99
           case "${policy:-1}" in 1) policy=latency ;; 2) policy=throughput ;; 3) policy=keep ;; *) return 99 ;; esac
           run_maintenance_action gp_live_update "$id" "$digest" "$policy"
           return $?
@@ -3595,10 +3628,10 @@ remove_tun() {
   show_header "Remove Tunnel"
   build_tunnel_inventory || return 1
   print_tunnel_inventory full || return 1
-  echo "Use row numbers, e.g. 1,3 or 1 3. 00 returns."
+  echo "Enter [Row] numbers only, e.g. 1,3.  00 Back"
   warn_msg "Type ALL to remove all tunnels."
   local selected idx i phase failures=0
-  read -rp "Rows to remove: " selected || return 99
+  ui_read "Rows to remove: " selected || return 99
   if is_main_menu_token "$selected"; then return_main_msg; return 99; fi
   if [[ $selected == ALL ]]; then
     echo
@@ -3630,13 +3663,8 @@ remove_tun() {
     return 1
   fi
   echo
-  echo -e "${C_BOLD}${C_WHITE}Selected tunnel(s) for removal:${C_RESET}"
-  for idx in "${SELECTED_ROWS[@]}"; do
-    i=$((idx - 1))
-    printf "  - row %s: %s tunnel %s (%s) -> remote %s
-"       "$idx" "${INV_TYPE[$i]}" "${INV_ID[$i]}" "${INV_IFACE[$i]}" "${INV_TARGET[$i]:-N/A}"
-  done
-  echo
+  printf '%bREMOVE  %s selected%b\n' "$C_BOLD$C_RED" "${#SELECTED_ROWS[@]}" "$C_RESET"
+  print_tunnel_inventory confirm "${SELECTED_ROWS[@]}" || return 1
   if ! confirm_yes "Remove selected tunnel(s) completely?"; then
     echo "Cancelled."
     return
@@ -3662,7 +3690,7 @@ remove_tun() {
 list_saved_tunnels() {
   show_header "Saved / Active Tunnels"
   build_tunnel_inventory && print_tunnel_inventory full || return 1
-  echo "Active: link up. ESP also requires an installed SA."
+  echo "UP: link up. ESP also requires an installed SA."
   echo "Use menu 4 to check reachability."
 }
 
@@ -3756,7 +3784,7 @@ tunnel_speed_test_menu() {
   ui_group "Server role"
   ui_option 1 "Iran / run tests"
   ui_option 2 "Kharej / start test server"
-  read -rp "Choose [1-2] (00=menu): " role || return 99
+  ui_read "Choose [1-2] (00=menu): " role || return 99
   if is_main_menu_token "$role"; then return_main_msg; return 99; fi
   case "$role" in
     2)
@@ -3770,12 +3798,12 @@ tunnel_speed_test_menu() {
   build_tunnel_inventory || return 1
   print_tunnel_inventory || return 1
   echo "Choose rows, e.g. 1,3 or 1 3."
-  echo "0) Test ALL listed tunnels"
+  ui_option 0 "Test all listed tunnels"
   echo "Tests follow the table order. Duplicate rows are ignored."
-  read -rp "Tunnel rows (00=menu): " selected || return 99
+  ui_read "Tunnel rows (00=menu): " selected || return 99
   if is_main_menu_token "$selected"; then return_main_msg; return 99; fi
   parse_tunnel_rows "$selected" "${#INV_TYPE[@]}" || return 1
-  read -rp "Duration per tunnel in seconds [10] (00=menu): " duration || return 99
+  ui_read "Duration per tunnel in seconds [10] (00=menu): " duration || return 99
   if is_main_menu_token "$duration"; then return_main_msg; return 99; fi
   duration="${duration:-10}"
   [[ "$duration" =~ ^[0-9]{1,4}$ ]] && [ "$((10#$duration))" -ge 1 ] && [ "$((10#$duration))" -le 3600 ] || {
@@ -3787,7 +3815,7 @@ tunnel_speed_test_menu() {
   echo "Keep the outside speed-test server running. These client tests stop automatically."
   local direction leg
   local -a legs=() opts=()
-  read -rp "1 Iran -> Kharej | 2 Reverse | 3 Both [1, 00=back]: " direction || return 99
+  ui_read "1 Iran -> Kharej | 2 Reverse | 3 Both [1, 00=back]: " direction || return 99
   case ${direction:-1} in
     1) legs=(upload) ;;
     2) legs=(download) ;;
@@ -3836,13 +3864,8 @@ tunnel_speed_test_menu() {
   done
   speed_test_restore_int_trap "$saved_int"
   echo
-  echo "Speed test summary"
-  printf '%4s  %-11s %-4s %-12s %s\n' "Row" "Type" "ID" "Interface" "Result"
-  local n
-  for n in "${!SELECTED_ROWS[@]}"; do
-    row="${SELECTED_ROWS[$n]}"; idx=$((row - 1))
-    printf '%4s  %-11s %-4s %-12s %s\n' "$row" "${INV_TYPE[$idx]}" "${INV_ID[$idx]}" "${INV_IFACE[$idx]}" "${results[$n]:-NOT-RUN}"
-  done
+  ui_group "Speed test summary"
+  print_tunnel_inventory speed "${SELECTED_ROWS[@]}"
   echo "Selected=${#SELECTED_ROWS[@]} completed=$completed ok=$ok failed=$failed skipped=$skipped"
   echo "Iran client tests finished. The outside server remains running until you close it."
   return 0
@@ -3898,8 +3921,8 @@ test_tunnels_menu() {
   local -a SELECTED_ROWS=()
   show_header "Ping"
   build_tunnel_inventory && print_tunnel_inventory ping || return 1
-  echo "4 packets   |   0 All   |   00 Back"
-  read -rp "Rows (example 1,3): " selected || return 99
+  printf '%b4 packets    [0] All    [00] Back%b\n' "$C_CYAN" "$C_RESET"
+  ui_read "Rows (example 1,3): " selected || return 99
   [[ $selected != 00 ]] || return 99
   parse_tunnel_rows "$selected" "${#INV_ID[@]}" || return 1
   echo
@@ -4120,7 +4143,7 @@ diagnostics_menu() {
     ui_option 7 "ESP-in-UDP routes and counters"
     ui_option 00 "Back" "$C_DIM"
     echo
-    read -rp "Choose diagnostics option [1-7/00]: " DIAG_CHOICE || return 99
+    ui_read "Choose diagnostics option [1-7/00]: " DIAG_CHOICE || return 99
     case "$DIAG_CHOICE" in
       1) diagnostics_show_events; pause ;;
       2) diagnostics_show_services; pause ;;
@@ -4376,7 +4399,7 @@ haproxy_prompt_protocol() {
   echo -e "  ${C_YELLOW}1)${C_RESET} TCP  ${C_DIM}(HAProxy TCP + automatic UDP forward; recommended for Shadowsocks/raw TCP)${C_RESET}"
   echo -e "  ${C_CYAN}2)${C_RESET} HTTP ${C_DIM}(HAProxy HTTP/WebSocket only; managed UDP rules are removed)${C_RESET}"
   echo
-  read -rp "Choose protocol [1=tcp, 2=http] (00=menu): " input
+  ui_read "Choose protocol [1=tcp, 2=http] (00=menu): " input
   if is_main_menu_token "$input"; then return_main_msg; return 99; fi
   case "$(printf '%s' "$input" | tr '[:upper:]' '[:lower:]')" in
     1|tcp|t) HAP_SELECTED_PROTO="tcp" ;;
@@ -4397,7 +4420,7 @@ haproxy_prompt_target_ip() {
   else
     warn_msg "No managed tunnel was found. You can still enter a target IPv4 manually."
   fi
-  read -rp "$prompt_label (00=menu): " input
+  ui_read "$prompt_label (00=menu): " input
   if is_main_menu_token "$input"; then return_main_msg; return 99; fi
   if validate_ipv4 "$input"; then
     HAP_TARGET_IP="$input"
@@ -4604,7 +4627,7 @@ haproxy_list_forwards() {
     warn_msg "No forwarded ports found in $HAPROXY_CONFIG"
     return 0
   fi
-  printf "${C_DIM}%8s  %-15s %-12s %-8s %-6s${C_RESET}\n" "Port" "Target-IP" "Target-Port" "Protocol" "UDP"
+  printf "${C_BOLD}${C_CYAN}%8s  %-15s %-12s %-8s %-6s${C_RESET}\n" "Port" "Target-IP" "Target-Port" "Protocol" "UDP"
   printf "${C_DIM}%s${C_RESET}\n" "-------------------------------------------------------------"
   while read -r port ip tport proto; do
     [ -n "${port:-}" ] || continue
@@ -4623,7 +4646,7 @@ haproxy_add_port() {
   local raw_ports tmp port
   echo "00) Back to main menu"
   echo "Examples: 2044   |   2086 443 2052   |   2086,443,2052"
-  read -rp "Enter local port(s) to add/update (comma or space separated): " raw_ports
+  ui_read "Enter local port(s) to add/update (comma or space separated): " raw_ports
   if is_main_menu_token "$raw_ports"; then return_main_msg; return 99; fi
   haproxy_parse_port_list "$raw_ports" || return 1
   echo
@@ -4659,7 +4682,7 @@ haproxy_delete_port() {
   tmp="$(haproxy_entries_tmp)" || return 1
   [[ -s $tmp ]] || { rm -f "$tmp"; warn_msg "No ports found."; return 0; }
   haproxy_list_forwards
-  read -rp "Ports to delete (e.g. 30,1030 2044 | 00=back): " raw || { rm -f "$tmp"; return 99; }
+  ui_read "Ports to delete (e.g. 30,1030 2044 | 00=back): " raw || { rm -f "$tmp"; return 99; }
   if is_main_menu_token "$raw"; then rm -f "$tmp"; return 99; fi
   haproxy_parse_port_list "$raw" || { rm -f "$tmp"; return 1; }
   local -A known=()
@@ -4682,7 +4705,7 @@ haproxy_change_one_ip() {
   haproxy_list_forwards
   echo
   echo "00) Back to main menu"
-  read -rp "Enter local port to change IP (00=menu): " port
+  ui_read "Enter local port to change IP (00=menu): " port
   if is_main_menu_token "$port"; then rm -f "$tmp"; return_main_msg; return 99; fi
   validate_port "$port" || { err_msg "Invalid port."; rm -f "$tmp"; return 1; }
   if ! awk -v p="$port" '$1==p{found=1} END{exit found?0:1}' "$tmp"; then
@@ -4701,7 +4724,7 @@ haproxy_change_one_ip() {
 haproxy_show_protocol_rows() {
   local entries="$1"
   local n=0 proto color udp
-  printf "${C_DIM}%4s  %8s  %-15s %-12s %-8s %-6s${C_RESET}\n" "No" "Port" "Target-IP" "Target-Port" "Protocol" "UDP"
+  printf "${C_BOLD}${C_CYAN}%4s  %8s  %-15s %-12s %-8s %-6s${C_RESET}\n" "No" "Port" "Target-IP" "Target-Port" "Protocol" "UDP"
   printf "${C_DIM}%s${C_RESET}\n" "-------------------------------------------------------------------"
   while read -r port ip tport proto; do
     [ -n "${port:-}" ] || continue
@@ -4726,7 +4749,7 @@ haproxy_change_protocol() {
   echo -e "${C_GREEN}0)${C_RESET} toggle protocol for ALL ports"
   echo -e "${C_DIM}00) Back to main menu${C_RESET}"
   echo
-  read -rp "Choose row number to toggle protocol [number/0/00]: " selected
+  ui_read "Choose row number to toggle protocol [number/0/00]: " selected
   if is_main_menu_token "$selected"; then rm -f "$tmp"; return_main_msg; return 99; fi
   if [ "$selected" = "0" ]; then
     awk '{proto=$4; if(proto=="") proto="http"; if(proto=="tcp") proto="http"; else proto="tcp"; print $1, $2, $3, proto}' "$tmp" > "$tmp.new" || { rm -f "$tmp" "$tmp.new"; return 1; }
@@ -4803,7 +4826,7 @@ haproxy_menu() {
     ui_option 8 "Repair UDP forwarding"
     ui_option 00 "Back" "$C_DIM"
     echo
-    read -rp "Choose HAProxy option [1-8/00]: " HAP_CHOICE || return 99
+    ui_read "Choose HAProxy option [1-8/00]: " HAP_CHOICE || return 99
     case "$HAP_CHOICE" in
       1) haproxy_run_action haproxy_list_forwards || return 0 ;;
       2) haproxy_run_action haproxy_add_port || return 0 ;;
@@ -4924,7 +4947,7 @@ performance_menu() {
     ui_option 4 "Remove legacy WSS / Vira / aggregate" "$C_RED"
       ui_option 00 "Back" "$C_DIM"
     local choice
-    read -rp "Choose [1-4/00]: " choice || return 99
+    ui_read "Choose [1-4/00]: " choice || return 99
     case "$choice" in
       1) performance_status; pause ;;
       2) if confirm_yes "Apply the balanced capacity profile?"; then apply_capacity_profile; fi; pause ;;
@@ -5174,14 +5197,14 @@ fw_menu() {
   ui_option 3 "Stop sync and keep existing rules"
   ui_option 00 "Back" "$C_DIM"
   echo "Never enables, disables, resets or reloads UFW."
-  echo "Keep your current SSH session open and verify a second login."
-  if [[ -f "$GRETUN_FW_DIR/automatic" ]]; then echo "Automatic sync: on"; else echo "Automatic sync: off"; fi
+  warn_msg "Keep your current SSH session open and verify a second login."
+  if [[ -f "$GRETUN_FW_DIR/automatic" ]]; then ok_msg "Automatic sync: on"; else info_msg "Automatic sync: off"; fi
   local choice input
-  read -rp "Choose: " choice || return 99
+  ui_read "Choose: " choice || return 99
   if [[ $choice == 1 || $choice == 2 ]]; then
     echo "SSH source: Enter = current SSH client, or enter a trusted IP/CIDR."
     echo "Only type any if SSH should be reachable from ALL addresses."
-    read -rp "SSH source [Enter=current, 00=back]: " input || return 99
+    ui_read "SSH source [Enter=current, 00=back]: " input || return 99
     [[ $input != 00 ]] || return 99
     if [[ -n $input ]]; then local -x GRETUN_SSH_FROM="$input"; fi
   fi
@@ -5267,8 +5290,8 @@ show_menu() {
   echo
   ui_option 0 "Exit" "$C_DIM"
   echo
-  printf '  %b88  Update from GitHub%b\n\n' "$C_DIM" "$C_RESET"
-  read -rp "Choose [0-10/88]: " CHOICE || exit 0
+  printf '  %b[88]  Update from GitHub%b\n\n' "$C_DIM" "$C_RESET"
+  ui_read "Choose [0-10/88]: " CHOICE || exit 0
   case "$CHOICE" in
     1) ui_action menu_config_tunnel ;;
     2) ui_action run_maintenance_action remove_tun ;;
