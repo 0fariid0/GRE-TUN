@@ -19,8 +19,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" && ( $0 == /dev/fd/* || $0 == /proc/*/fd/* ) && 
 fi
 #!/bin/bash
 set -euo pipefail
-# GRE-TUN 12.2.1 | English UI | local and streamed launch
-APP_VERSION="12.2.1"
+# GRE-TUN 12.8.0 | English UI | local and streamed launch
+APP_VERSION="12.8.0"
 GRE_CONFIG_DIR="/etc/gre-tunnels"
 GRE_LEGACY_CONF_FILE="/etc/gre-tunnel.conf"
 INSTALL_BIN="/usr/local/bin/gretun-manager.sh"
@@ -84,7 +84,7 @@ AGG_FAIL_LIMIT=3
 WG_RECENT_HANDSHAKE_SECONDS=180
 DEPENDENCY_STATE_DIR="/var/lib/gretun-manager/dependencies"
 # Color/theme helpers
-if [ -t 1 ]; then
+if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-dumb} != dumb ]]; then
   C_RESET='\033[0m'
   C_BOLD='\033[1m'
   C_DIM='\033[2m'
@@ -98,6 +98,27 @@ if [ -t 1 ]; then
 else
   C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_BLUE=''; C_MAGENTA=''; C_CYAN=''; C_WHITE=''
 fi
+if [[ -n $C_RESET ]]; then
+  C_BLUE='\033[94m'
+  if [[ $TERM == *256color* || ${COLORTERM:-} == truecolor ]]; then
+    C_BLUE='\033[38;5;111m'
+    C_MAGENTA='\033[38;5;177m'
+    C_CYAN='\033[38;5;81m'
+    C_GREEN='\033[38;5;78m'
+    C_RED='\033[38;5;203m'
+    C_YELLOW='\033[38;5;221m'
+    C_WHITE='\033[38;5;253m'
+  fi
+fi
+ui_read() {
+  local __prompt __ink=$C_CYAN
+  case $1 in
+    *[Rr]emove*|*[Dd]elete*|*'Are you sure?'*) __ink=$C_RED ;;
+    'Enter to return'*) __ink=$C_DIM ;;
+  esac
+  printf -v __prompt '%b%s%b' "$__ink" "$1" "$C_RESET"
+  read -rp "$__prompt" "$2"
+}
 ok_msg() { echo -e "${C_GREEN}[OK]${C_RESET} $*"; }
 warn_msg() { echo -e "${C_YELLOW}[WARN]${C_RESET} $*"; }
 err_msg() { echo -e "${C_RED}[ERR]${C_RESET} $*"; }
@@ -256,7 +277,9 @@ run_maintenance_action() (
   flock -n 9 || { err_msg "Another edit is running."; return 1; }
   printf '%s %s\n' "$BASHPID" "$(date +%s)" > "$MAINTENANCE_FLAG" || return 1
   trap 'rm -f "$MAINTENANCE_FLAG"' EXIT
-  "$@"
+  if [[ $1 == gp_live_update ]]; then fw_auto || return 1; fi
+  "$@" || return $?
+  if [[ $1 != gp_live_update ]]; then fw_auto || return 1; fi
 )
 ensure_root() {
   if [ "$(id -u)" -ne 0 ]; then
@@ -281,7 +304,16 @@ validate_ipv4() {
   done
 }
 list_local_ipv4s() {
-  ip -o -4 addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print "  - " a[1] " on " $2}' || true
+  ip -o -4 addr show scope global 2>/dev/null | awk '
+    {
+      split($4,a,"/"); dev=$2; sub(/@.*/, "", dev)
+      if (dev ~ /^(espgt|ovtcp|vxplus|gre|greplus|wgtun)[0-9]+$/) {
+        id=dev; sub(/^[a-z]+/,"",id)
+        kind=dev; sub(/[0-9]+$/,"",kind)
+        print 1,id,kind,NR,a[1],dev
+      } else print 0,0,"-",NR,a[1],dev
+    }' | LC_ALL=C sort -k1,1n -k2,2n -k3,3 -k4,4n |
+    awk '{printf "  %-15s %s\n", $5, $6}' || true
 }
 local_ipv4_is_assigned() {
   local want="$1"
@@ -293,21 +325,21 @@ prompt_local_tunnel_ip() {
   local input detected listed_ips
   detected="$(detect_local_public_ip || true)"
   [ -n "$default_ip" ] || default_ip="$detected"
-  echo "Available local IPv4 addresses on this server:"
+  ui_group "Local IPv4 addresses"
   listed_ips="$(list_local_ipv4s)"
   if [ -n "$listed_ips" ]; then
     echo "$listed_ips"
   else
     echo "  none detected by iproute2"
   fi
-  echo "Detected default IPv4: ${detected:-UNKNOWN}"
+
   echo
   if [ -n "$default_ip" ]; then
-    read -rp "$prompt_label [$default_ip] (00=menu): " input
+    ui_read "$prompt_label [$default_ip] (00=menu): " input
     if is_main_menu_token "$input"; then return_main_msg; return 99; fi
     input="${input:-$default_ip}"
   else
-    read -rp "$prompt_label (00=menu): " input
+    ui_read "$prompt_label (00=menu): " input
     if is_main_menu_token "$input"; then return_main_msg; return 99; fi
   fi
   if ! validate_ipv4 "$input"; then
@@ -320,11 +352,11 @@ prompt_remote_public_ip() {
   local default_ip="${1:-}"
   local input
   if [ -n "$default_ip" ]; then
-    read -rp "Enter REMOTE server Public IPv4 [$default_ip] (00=menu): " input
+    ui_read "Enter REMOTE server Public IPv4 [$default_ip] (00=menu): " input
     if is_main_menu_token "$input"; then return_main_msg; return 99; fi
     REMOTE_PUBLIC_IP="${input:-$default_ip}"
   else
-    read -rp "Enter REMOTE server Public IPv4 (00=menu): " REMOTE_PUBLIC_IP
+    ui_read "Enter REMOTE server Public IPv4 (00=menu): " REMOTE_PUBLIC_IP
     if is_main_menu_token "$REMOTE_PUBLIC_IP"; then return_main_msg; return 99; fi
   fi
   if ! validate_ipv4 "$REMOTE_PUBLIC_IP"; then
@@ -332,22 +364,53 @@ prompt_remote_public_ip() {
     return 1
   fi
 }
+ui_width() {
+  local width="${COLUMNS:-}"
+  if [[ ! $width =~ ^[1-9][0-9]{1,3}$ ]]; then
+    width=$(stty size 2>/dev/null | awk '{print $2}') || width=80
+  fi
+  [[ $width =~ ^[1-9][0-9]{1,3}$ ]] || width=80
+  echo "$width"
+}
+ui_line() {
+  local width bar
+  width=$(ui_width)
+  ((width <= 86)) || width=86
+  printf -v bar '%*s' "$((width-1))" ''
+  printf '%b%s%b\n' "$C_DIM" "${bar// /-}" "$C_RESET"
+}
 show_header() {
-  local title="${1:-Tunnel Management}"
+  local title="${1:-Tunnels}"
   if [[ -z ${HEADER_IP:-} || $((SECONDS - ${HEADER_AT:-0})) -gt 30 ]]; then
     HEADER_IP="$(detect_local_public_ip || true)"; HEADER_IP=${HEADER_IP:-UNKNOWN}; HEADER_AT=$SECONDS
   fi
-  local ip_addr="$HEADER_IP"
-  clear 2>/dev/null || true
-  echo -e "${C_CYAN}${C_BOLD}╔══════════════════════════════════════════════════════╗${C_RESET}"
-  printf "${C_CYAN}${C_BOLD}║${C_RESET} %-52s ${C_CYAN}${C_BOLD}║${C_RESET}\n" "$title"
-  printf "${C_CYAN}${C_BOLD}║${C_RESET} Local public IP: %-35s ${C_CYAN}${C_BOLD}║${C_RESET}\n" "${ip_addr:-UNKNOWN}"
-  echo -e "${C_CYAN}${C_BOLD}╚══════════════════════════════════════════════════════╝${C_RESET}"
-  echo
+  if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then clear 2>/dev/null || true; fi
+  local display_ip="$HEADER_IP"
+  [[ $title != Ping ]] || display_ip=""
+  printf '%bGRE-TUN  v%s%b    %s\n' "$C_CYAN$C_BOLD" "$APP_VERSION" "$C_RESET" "$display_ip"
+  ui_line
+  printf '%b%s%b\n\n' "$C_BOLD$C_BLUE" "$title" "$C_RESET"
+}
+ui_option() {
+  local ink=${3:-$C_CYAN} text=$C_WHITE
+  if [[ $ink == "$C_RED" || $ink == "$C_DIM" ]]; then text=$ink; fi
+  printf '  %b%4s%b  %b%s%b\n' "$ink" "[$1]" "$C_RESET" "$text" "$2" "$C_RESET"
+}
+ui_group() {
+  printf '\n%b%s%b\n' "$C_BOLD$C_BLUE" "$1" "$C_RESET"
+}
+ui_action() {
+  local rc=0
+  "$@" || rc=$?
+  if (( rc != 99 )); then pause; fi
+  return 0
 }
 pause() {
-  read -rp "Press Enter to continue..." _
+  printf '\n'
+  ui_read "Enter to return... " _ || exit 0
 }
+
+
 validate_tunnel_id() {
   local id="${1:-}"
   [[ "$id" =~ ^[1-9][0-9]{0,2}$ ]] || return 1
@@ -360,7 +423,7 @@ validate_port() {
 }
 prompt_tunnel_id() {
   local prompt="${1:-Enter tunnel number [1-254]: }"
-  read -rp "$prompt" TUNNEL_ID
+  ui_read "$prompt" TUNNEL_ID
   if is_main_menu_token "$TUNNEL_ID"; then return_main_msg; return 99; fi
   if ! validate_tunnel_id "$TUNNEL_ID"; then
     echo "Invalid tunnel number. Use a number from 1 to 254."
@@ -369,10 +432,11 @@ prompt_tunnel_id() {
   TUNNEL_ID="$((10#$TUNNEL_ID))"
 }
 prompt_role() {
-  echo "1) Iran / local-side role"
-  echo "2) Kharej / remote-side role"
+  ui_group "Server role"
+  ui_option 1 "Iran"
+  ui_option 2 "Kharej"
   echo
-  read -rp "Select server role [1-2] (00=menu): " ROLE
+  ui_read "Select server role [1-2] (00=menu): " ROLE
   if is_main_menu_token "$ROLE"; then return_main_msg; return 99; fi
   if [[ "$ROLE" != "1" && "$ROLE" != "2" ]]; then
     echo "Invalid selection"
@@ -380,24 +444,28 @@ prompt_role() {
   fi
 }
 ask_tunnel_type() {
-  echo "Select tunnel type:"
-  echo "1) Normal GRE tunnel"
-  echo "2) WireGuard tunnel (direct UDP or over selected GRE / GRE Plus)"
-  echo "3) GRE Plus (separate high-capacity GRE, no encryption)"
+  ui_option 1 "GRE" "$C_WHITE"
+  ui_option 2 "WireGuard  /  direct or over GRE" "$C_GREEN"
+  ui_option 3 "GRE Plus" "$C_BLUE"
+  ui_option 4 "OpenVPN TCP  /  TUN" "$C_MAGENTA"
+  ui_option 5 "VXLAN Plus" "$C_CYAN"
+  ui_option 00 "Back" "$C_DIM"
   echo
-  read -rp "Choose [1-3] (00=menu): " TUNNEL_TYPE_CHOICE
+  ui_read "Choose [1-5] (00=menu): " TUNNEL_TYPE_CHOICE
   if is_main_menu_token "$TUNNEL_TYPE_CHOICE"; then return_main_msg; return 99; fi
   case "$TUNNEL_TYPE_CHOICE" in
     1) SELECTED_TUNNEL_TYPE="gre" ;;
     2) SELECTED_TUNNEL_TYPE="wireguard" ;;
     3) SELECTED_TUNNEL_TYPE="greplus" ;;
+    4) SELECTED_TUNNEL_TYPE=ovtcp ;;
+    5) SELECTED_TUNNEL_TYPE=vxplus ;;
     *) echo "Invalid tunnel type"; return 1 ;;
   esac
 }
 confirm_yes() {
   local prompt="$1"
   local answer
-  read -rp "$prompt [y/N] (00=menu): " answer
+  ui_read "$prompt [y/N] (00=menu): " answer
   if is_main_menu_token "$answer"; then return_main_msg; return 99; fi
   case "$answer" in
     [Yy]*) return 0 ;;
@@ -407,7 +475,7 @@ confirm_yes() {
 confirm_default_yes() {
   local prompt="$1"
   local answer
-  read -rp "$prompt [Y/n] (00=menu): " answer
+  ui_read "$prompt [Y/n] (00=menu): " answer
   if is_main_menu_token "$answer"; then return_main_msg; return 99; fi
   case "$answer" in
     [Nn]*) return 1 ;;
@@ -476,7 +544,7 @@ ensure_feature_dependencies() {
 }
 # Only install the exact local copy that was reviewed.
 install_manager_binary() {
-  local source_path="${BASH_SOURCE[0]:-$0}"
+  local source_path="${1:-${BASH_SOURCE[0]:-$0}}"
   local target_dir tmp
   target_dir="$(dirname "$INSTALL_BIN")"
   tmp="${INSTALL_BIN}.tmp.$$"
@@ -1093,41 +1161,6 @@ gre_collect_ids() {
     ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -E '^gre[0-9]+$' | sed 's/^gre//' | awk '$1 >= 1 && $1 <= 254' || true
   } | sort -n -u
 }
-gre_list_tunnels() {
-  echo "Normal GRE tunnels:"
-  local ids id ifc file service_state remote
-  ids="$(gre_collect_ids || true)"
-  if [ -z "$ids" ]; then
-    echo "  none"
-    return 0
-  fi
-  while IFS= read -r id; do
-    [ -n "$id" ] || continue
-    ifc="$(gre_iface "$id")"
-    file="$(gre_config_file "$id")"
-    service_state="not-installed"
-    remote="unknown"
-    if gre_load_config "$id"; then
-      remote="${REMOTE_PUBLIC_IP:-unknown}"
-    fi
-    if command -v systemctl >/dev/null 2>&1; then
-      if [ -f "$GRE_SERVICE_TEMPLATE" ]; then
-        service_state="template-installed"
-      fi
-      if systemctl is-enabled --quiet "$(gre_service_name "$id")" 2>/dev/null; then
-        service_state="enabled"
-      fi
-      if systemctl is-active --quiet "$(gre_service_name "$id")" 2>/dev/null; then
-        service_state="active"
-      fi
-    fi
-    if tunnel_iface_is_up "$ifc"; then
-      echo "  - tunnel $id | iface $ifc | active | remote public: $remote | config: $file | service: $service_state"
-    else
-      echo "  - tunnel $id | iface $ifc | inactive | remote public: $remote | config: $file | service: $service_state"
-    fi
-  done <<< "$ids"
-}
 gre_create_tunnel() {
   local interactive=${1:-0}
   if ! validate_tunnel_id "${TUNNEL_ID:-}"; then
@@ -1230,70 +1263,11 @@ gre_menu_config_tunnel() {
   prompt_remote_public_ip "$existing_remote_ip" || return
   echo
   local mtu_input
-  read -rp "GRE MTU [Enter=${GRE_MTU:-1390}, 00=back]: " mtu_input || return 99
+  ui_read "GRE MTU [Enter=${GRE_MTU:-1390}, 00=back]: " mtu_input || return 99
   [[ $mtu_input != 00 ]] || return 99
   GRE_MTU="${mtu_input:-${GRE_MTU:-1390}}"
   valid_mtu "$GRE_MTU" || return 1
   run_maintenance_action safe_gre_edit gre || { err_msg "GRE edit failed"; return 1; }
-}
-gre_check_one_tunnel() {
-  local id="$1"
-  local ifc
-  ifc="$(gre_iface "$id")"
-  echo
-  echo "GRE tunnel $id ($ifc) status"
-  echo "--------------------------------"
-  if ip link show "$ifc" >/dev/null 2>&1; then
-    echo "$ifc: exists"
-    ip -br addr show "$ifc" 2>/dev/null || true
-    local remote_public_of_tun
-    remote_public_of_tun=$(ip tunnel show "$ifc" 2>/dev/null | awk -F'remote ' '{print $2}' | awk '{print $1}') || true
-    if [ -n "$remote_public_of_tun" ]; then
-      echo "Tunnel remote public IP: $remote_public_of_tun"
-      if gre_load_config "$id" && [ -n "${LOCAL_PUBLIC_IP:-}" ]; then echo "Tunnel local public IP : $LOCAL_PUBLIC_IP"; fi
-      echo "Pinging remote public IP (1 try)..."
-      ping -c 1 -W 1 "$remote_public_of_tun" 2>&1 || true
-    fi
-    if gre_load_config "$id" && [ -n "${REMOTE_GRE_IP:-}" ]; then
-      echo "Pinging remote GRE inner IP $REMOTE_GRE_IP (4 tries)..."
-      if ping -c 4 "$REMOTE_GRE_IP" >/tmp/gre_ping_$$.log 2>&1; then
-        cat /tmp/gre_ping_$$.log
-        echo "GRE inner tunnel is UP"
-      else
-        cat /tmp/gre_ping_$$.log
-        echo "GRE inner tunnel seems DOWN"
-      fi
-      rm -f /tmp/gre_ping_$$.log
-    else
-      echo "No saved inner GRE IP for tunnel $id; save config first for inner ping test."
-    fi
-  else
-    echo "$ifc interface not found"
-  fi
-}
-gre_status_check() {
-  show_header "Normal GRE Tunnel Status"
-  gre_list_tunnels
-  echo
-  read -rp "Enter GRE tunnel number to check, leave empty for all, or 00=menu: " selected_id
-  if is_main_menu_token "$selected_id"; then return_main_msg; return 99; fi
-  if [ -n "$selected_id" ]; then
-    if ! validate_tunnel_id "$selected_id"; then
-      echo "Invalid tunnel number. Use 1 to 254."
-      return
-    fi
-    gre_check_one_tunnel "$selected_id"
-    return
-  fi
-  local ids id
-  ids="$(gre_collect_ids || true)"
-  if [ -z "$ids" ]; then
-    echo "No GRE tunnels found."
-    return
-  fi
-  while IFS= read -r id; do
-    [ -n "$id" ] && gre_check_one_tunnel "$id"
-  done <<< "$ids"
 }
 gre_remove_one_tunnel() {
   local id="$1"
@@ -1324,32 +1298,6 @@ gre_remove_one_tunnel() {
     systemctl daemon-reload || true
   fi
   echo "[OK] GRE tunnel $id removed."
-}
-gre_remove_menu() {
-  show_header "Remove Normal GRE Tunnel"
-  gre_list_tunnels
-  echo
-  local ids selected_id
-  ids="$(gre_collect_ids || true)"
-  if [ -z "$ids" ]; then
-    echo "No GRE tunnels found."
-    return
-  fi
-  read -rp "Enter GRE tunnel number to remove, for example 1, or 00=menu: " selected_id
-  if is_main_menu_token "$selected_id"; then return_main_msg; return 99; fi
-  if ! validate_tunnel_id "$selected_id"; then
-    echo "Invalid tunnel number."
-    return
-  fi
-  if ! echo "$ids" | grep -qx "$selected_id"; then
-    echo "GRE tunnel $selected_id was not found in the list."
-    return
-  fi
-  if confirm_yes "Are you sure you want to remove GRE tunnel $selected_id completely?"; then
-    gre_remove_one_tunnel "$selected_id"
-  else
-    echo "Cancelled."
-  fi
 }
 gre_install_service() {
   local id="${1:-${TUNNEL_ID:-}}"
@@ -1441,6 +1389,8 @@ gp_probe() {
   # Require two answers. A single lost packet need not reduce the MTU.
   local bind=$1 host=$2 payload=$3 result
   result="$(LC_ALL=C ping -4 -n -I "$bind" -M do -s "$payload" -c 3 -i 0.15 -W 1 -w 2 "$host" 2>/dev/null)" || :
+  if [[ $result =~ ([23])[[:space:]]received ]]; then return 0; fi
+  result="$(LC_ALL=C ping -4 -n -I "$bind" -M do -s "$payload" -c 3 -i 1 -W 1 -w 4 "$host" 2>&1)" || :
   [[ $result =~ ([23])[[:space:]]received ]]
 }
 gp_search() {
@@ -1465,13 +1415,43 @@ greplus_detect_mtu() {
   echo "$cap"
 }
 gp_sample() {
-  local raw
-  raw="$(LC_ALL=C ping -4 -n -I "$1" -c 12 -i 0.12 -w 4 -W 1 "$2" 2>/dev/null)" || :
-  printf '%s\n' "$raw" | awk '
-  /time[=<]/ {sub(/^.*time[=<]/,""); v=$1+0; if(n){d=v-last; j+=d<0?-d:d} last=v; sum+=v;n++}
-  END{if(n<2){print "Insufficient replies"; exit 1}
-  printf "RTT avg %.2f ms | mean absolute RTT change %.2f ms | replies %d/12\n",sum/n,j/(n-1),n}'
+  local raw rc report count interval deadline
+  for count in 12 4; do
+    if ((count==12)); then interval=0.12; deadline=4
+    else interval=1; deadline=6; fi
+    rc=0
+    raw="$(LC_ALL=C ping -4 -n -I "$1" -c "$count" -i "$interval" -w "$deadline" -W 1 "$2" 2>&1)" || rc=$?
+    if report="$(printf '%s\n' "$raw" | LC_ALL=C awk -v total="$count" '
+      /time[[:space:]]*[=<][[:space:]]*[0-9]/ {
+        sub(/^.*time[[:space:]]*[=<][[:space:]]*/,"");v=$1+0
+        if(n){d=v-last;j+=(d<0?-d:d)} last=v;sum+=v;n++
+      }
+      END{if(n<2) exit 1
+        printf "RTT avg %.2f ms | mean absolute RTT change %.2f ms | replies %d/%d\n",sum/n,j/(n-1),n,total}')"; then
+      printf '%s\n' "$report"; return 0
+    fi
+    printf 'Ping %s -> %s: fewer than two RTT samples (exit %s).\n' "$1" "$2" "$rc" >&2
+    printf '%s\n' "$raw" | tail -n 8 >&2
+    ((rc!=127)) || return 1
+    if ((count==12)); then echo 'Retrying at one-second intervals...' >&2; fi
+  done
+  return 1
 }
+gp_diagnose() (
+  local id="${1:-}" dev peer src
+  validate_tunnel_id "$id" && greplus_load_config "$id" || { err_msg "Missing or invalid GRE Plus config"; return 1; }
+  dev="greplus$id"; peer="${REMOTE_GREPLUS_IP:-}"; src="${LOCAL_GREPLUS_IP:-}"; src="${src%%/*}"
+  validate_ipv4 "$src" && validate_ipv4 "$peer" || return 1
+  echo "Read-only GRE Plus check: $dev | local $src -> peer $peer"
+  ip -br -4 addr show dev "$dev" || return 1
+  tc qdisc show dev "$dev" || :
+  ip -4 route get "$peer" from "$src" || :
+  echo 'Interface-bound echo:'
+  if gp_sample "$dev" "$peer"; then return 0; fi
+  echo 'Source-IP comparison (diagnostic only):'
+  LC_ALL=C ping -4 -n -I "$src" -c 3 -W 2 "$peer" || :
+  return 1
+)
 gp_queue() {
   case "$2" in
     fq_codel) tc qdisc replace dev "$1" root fq_codel limit 1024 target 5ms interval 100ms ;;
@@ -1516,7 +1496,7 @@ gp_live_update() (
     echo "Switching resets queue parameters to profile defaults."
   fi
   echo "Before ($ifc, MTU $old, $oldq)"
-  gp_sample "$ifc" "$REMOTE_GREPLUS_IP" || { err_msg "Inner ICMP unavailable. Keeping existing settings."; return 1; }
+  gp_sample "$ifc" "$REMOTE_GREPLUS_IP" || { err_msg "Cannot confirm inner ping. Keeping existing settings. Run --diagnose-greplus $id"; return 1; }
   cap="$(gp_ceiling)" || return 1
   if ((cap>old)) && ! gp_probe "$LOCAL_PUBLIC_IP" "$REMOTE_PUBLIC_IP" "$cap"; then cap=$old; fi
   proposed=$cap
@@ -1595,7 +1575,9 @@ greplus_save_config() {
   mv -f "$temporary" "$file" || return 1
   echo "Saved GRE Plus tunnel $TUNNEL_ID configuration to $file"
 }
+legacy_moi() { grep -qx 'GP_MODE=moi' "$(greplus_config_file "$1")" 2>/dev/null; }
 greplus_load_config() {
+  if legacy_moi "$1"; then return 1; fi
   local id="$1" file
   validate_tunnel_id "$id" || return 1
   GREPLUS_MANUAL_MTU=auto; GREPLUS_QUEUE=fq; GREPLUS_VERIFIED=0
@@ -1761,17 +1743,6 @@ greplus_menu_config_tunnel() {
   prompt_local_tunnel_ip "$(detect_local_public_ip || true)" "LOCAL public IPv4" || return $?
   prompt_remote_public_ip "" || return $?
   run_maintenance_action safe_gre_edit greplus
-}
-greplus_list_tunnels() {
-  echo "GRE Plus tunnels:"
-  local ids id state
-  ids="$(greplus_collect_ids || true)"; [ -n "$ids" ] || { echo "  none"; return 0; }
-  while IFS= read -r id; do
-    [ -n "$id" ] || continue
-    greplus_load_config "$id" || continue
-    tunnel_iface_is_up "$(greplus_iface "$id")" && state=active || state=inactive
-    echo "  - tunnel $id | $(greplus_iface "$id") | $state | MTU $GREPLUS_MTU | peer $REMOTE_PUBLIC_IP | service $(greplus_service_name "$id")"
-  done <<< "$ids"
 }
 greplus_remove_one_tunnel() {
   local id="$1" ifc
@@ -2006,54 +1977,6 @@ wg_collect_ids() {
     ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -E "^${WG_IFACE_PREFIX}[0-9]+$" | sed "s/^${WG_IFACE_PREFIX}//" | awk '$1 >= 1 && $1 <= 254' || true
   } | sort -n -u
 }
-wg_list_tunnels() {
-  echo "WireGuard tunnels:"
-  local ids id ifc meta conf service_state remote port local_ip peer_state link_state endpoint_mode endpoint_ip
-  ids="$(wg_collect_ids || true)"
-  if [ -z "$ids" ]; then
-    echo "  none"
-    return 0
-  fi
-  while IFS= read -r id; do
-    [ -n "$id" ] || continue
-    ifc="$(wg_iface_name "$id")"
-    meta="$(wg_meta_file "$id")"
-    conf="$(wg_config_file "$id")"
-    service_state="not-installed"
-    remote="unknown"
-    endpoint_mode="public"
-    endpoint_ip="unknown"
-    port="$(wg_default_port "$id")"
-    local_ip="unknown"
-    peer_state="peer-key: unknown"
-    if wg_load_meta "$id"; then
-      remote="${REMOTE_PUBLIC_IP:-unknown}"
-      endpoint_mode="${WG_ENDPOINT_MODE:-public}"
-      endpoint_ip="${WG_ENDPOINT_IP:-${REMOTE_PUBLIC_IP:-unknown}}"
-      port="${LOCAL_WG_PORT:-$port}"
-      local_ip="${LOCAL_WG_IP:-unknown}"
-      if [ -n "${REMOTE_WG_PUBLIC_KEY:-}" ]; then
-        peer_state="peer-key: set"
-      else
-        peer_state="peer-key: pending"
-      fi
-    fi
-    if command -v systemctl >/dev/null 2>&1; then
-      if systemctl is-enabled --quiet "$(wg_service_name "$id")" 2>/dev/null; then
-        service_state="enabled"
-      fi
-      if systemctl is-active --quiet "$(wg_service_name "$id")" 2>/dev/null; then
-        service_state="active"
-      fi
-    fi
-    if tunnel_iface_is_up "$ifc"; then
-      link_state="active"
-    else
-      link_state="inactive"
-    fi
-    echo "  - tunnel $id | iface $ifc | $link_state | $peer_state | local IP: $local_ip | UDP: $port | endpoint: $endpoint_mode/$endpoint_ip | remote public: $remote | config: $conf | service: $service_state"
-  done <<< "$ids"
-}
 wg_write_config() {
   local id="$1" temporary
   local private_file conf allowed_ips private_key endpoint_ip endpoint_mode_note mtu_value endpoint_line=""
@@ -2157,7 +2080,7 @@ wg_create_tunnel() {
   if [ "$interactive" -eq 1 ] && [ -z "$REMOTE_WG_PUBLIC_KEY" ]; then
     echo "Paste the OTHER server public key here."
     echo "If you do not have it yet, press Enter; this tunnel will be saved as pending."
-    read -rp "REMOTE WireGuard public key (00=menu): " REMOTE_WG_PUBLIC_KEY
+    ui_read "REMOTE WireGuard public key (00=menu): " REMOTE_WG_PUBLIC_KEY
     if is_main_menu_token "$REMOTE_WG_PUBLIC_KEY"; then return_main_msg; return 99; fi
     REMOTE_WG_PUBLIC_KEY="$(normalize_wg_public_key "$REMOTE_WG_PUBLIC_KEY")"
     echo
@@ -2261,7 +2184,7 @@ wg_choose_auto_endpoint() {
       if ((gre_up)); then default=gre; elif ((plus_up)); then default=greplus; fi
     fi
     echo "Transport: 1) Public  2) gre$id (up=$gre_up)  3) greplus$id (up=$plus_up)"
-    read -rp "Transport [Enter=$default, 00=back]: " choice || return 99
+    ui_read "Transport [Enter=$default, 00=back]: " choice || return 99
     case "${choice:-$default}" in
       00) return 99 ;;
       public|1) return 0 ;;
@@ -2275,7 +2198,7 @@ wg_choose_auto_endpoint() {
   if [[ $interactive == 1 ]]; then
     local previous="$id" selected_id
     if [[ $selected == "${saved_mode:-}" && ${saved_transport:-} =~ ^(greplus|gre)([0-9]+)$ ]]; then previous="${BASH_REMATCH[2]}"; fi
-    read -rp "$selected transport ID [Enter=$previous, 00=back]: " selected_id || return 99
+    ui_read "$selected transport ID [Enter=$previous, 00=back]: " selected_id || return 99
     [[ $selected_id != 00 ]] || return 99
     id="${selected_id:-$previous}"
     validate_tunnel_id "$id" || { err_msg "Invalid transport number"; return 1; }
@@ -2323,7 +2246,7 @@ wg_select_local_port() {
 wg_prompt_remote_port() {
   local default_port="${1:-$(wg_default_port "$TUNNEL_ID")}" input
   echo "Use the ListenPort shown on the OTHER server (it may differ from this server)."
-  read -rp "REMOTE WireGuard UDP port [$default_port] (00=menu): " input || return 99
+  ui_read "REMOTE WireGuard UDP port [$default_port] (00=menu): " input || return 99
   if is_main_menu_token "$input"; then return_main_msg; return 99; fi
   input="${input:-$default_port}"
   validate_port "$input" || { err_msg "Invalid remote UDP port."; return 1; }
@@ -2518,7 +2441,7 @@ wg_menu_config_tunnel() {
     echo "Saved remote peer key found."
     echo "Press Enter to keep it, paste a new peer public key to replace it, or type CLEAR to reset this tunnel to pending."
     local peer_key_input
-    read -rp "REMOTE WireGuard public key [keep/CLEAR/new] (00=menu): " peer_key_input || return 99
+    ui_read "REMOTE WireGuard public key [keep/CLEAR/new] (00=menu): " peer_key_input || return 99
     if is_main_menu_token "$peer_key_input"; then return_main_msg; return 99; fi
     if [ "${peer_key_input^^}" = "CLEAR" ]; then
       REMOTE_WG_PUBLIC_KEY=""
@@ -2531,7 +2454,7 @@ wg_menu_config_tunnel() {
   if [ -z "$REMOTE_WG_PUBLIC_KEY" ]; then
     wg_generate_keys "$TUNNEL_ID" || return 1
     echo "Local WireGuard public key: $(cat "$(wg_public_key_file "$TUNNEL_ID")")"
-    read -rp "REMOTE WireGuard public key (Enter=pending, 00=menu): " REMOTE_WG_PUBLIC_KEY || return 99
+    ui_read "REMOTE WireGuard public key (Enter=pending, 00=menu): " REMOTE_WG_PUBLIC_KEY || return 99
     if is_main_menu_token "$REMOTE_WG_PUBLIC_KEY"; then return_main_msg; return 99; fi
     REMOTE_WG_PUBLIC_KEY="$(normalize_wg_public_key "$REMOTE_WG_PUBLIC_KEY")"
   fi
@@ -2645,30 +2568,6 @@ wg_check_one_tunnel() {
       journalctl -u "$svc" -n 20 --no-pager 2>/dev/null || true
     fi
   fi
-}
-wg_status_check() {
-  show_header "WireGuard Tunnel Status"
-  wg_list_tunnels
-  echo
-  read -rp "Enter WireGuard tunnel number to check, leave empty for all, or 00=menu: " selected_id
-  if is_main_menu_token "$selected_id"; then return_main_msg; return 99; fi
-  if [ -n "$selected_id" ]; then
-    if ! validate_tunnel_id "$selected_id"; then
-      echo "Invalid tunnel number. Use 1 to 254."
-      return
-    fi
-    wg_check_one_tunnel "$selected_id"
-    return
-  fi
-  local ids id
-  ids="$(wg_collect_ids || true)"
-  if [ -z "$ids" ]; then
-    echo "No WireGuard tunnels found."
-    return
-  fi
-  while IFS= read -r id; do
-    [ -n "$id" ] && wg_check_one_tunnel "$id"
-  done <<< "$ids"
 }
 wg_safe_cleanup_runtime() {
   local id="$1"
@@ -2807,28 +2706,6 @@ wg_restart_one_tunnel() {
   echo "[OK] Restarted $ifc"
   wg_check_one_tunnel "$id"
 }
-wg_repair_menu() {
-  show_header "WireGuard Repair / Restart"
-  wg_list_tunnels
-  echo
-  local ids selected_id
-  ids="$(wg_collect_ids || true)"
-  if [ -z "$ids" ]; then
-    echo "No WireGuard tunnels found."
-    return
-  fi
-  read -rp "Enter WireGuard tunnel number to repair/restart, for example 1, or 00=menu: " selected_id
-  if is_main_menu_token "$selected_id"; then return_main_msg; return 99; fi
-  if ! validate_tunnel_id "$selected_id"; then
-    echo "Invalid tunnel number."
-    return
-  fi
-  if ! echo "$ids" | grep -qx "$selected_id"; then
-    echo "WireGuard tunnel $selected_id was not found in the list."
-    return
-  fi
-  wg_restart_one_tunnel "$selected_id"
-}
 wg_apply_firewall_rules() (
   local id="$1" ifc
   wg_load_meta "$id" || return 1
@@ -2871,32 +2748,6 @@ wg_remove_one_tunnel() {
   fi
   echo "[OK] WireGuard tunnel $id removed."
 }
-wg_remove_menu() {
-  show_header "Remove WireGuard Tunnel"
-  wg_list_tunnels
-  echo
-  local ids selected_id
-  ids="$(wg_collect_ids || true)"
-  if [ -z "$ids" ]; then
-    echo "No WireGuard tunnels found."
-    return
-  fi
-  read -rp "Enter WireGuard tunnel number to remove, for example 1, or 00=menu: " selected_id
-  if is_main_menu_token "$selected_id"; then return_main_msg; return 99; fi
-  if ! validate_tunnel_id "$selected_id"; then
-    echo "Invalid tunnel number."
-    return
-  fi
-  if ! echo "$ids" | grep -qx "$selected_id"; then
-    echo "WireGuard tunnel $selected_id was not found in the list."
-    return
-  fi
-  if confirm_yes "Are you sure you want to remove WireGuard tunnel $selected_id completely, including keys?"; then
-    wg_remove_one_tunnel "$selected_id"
-  else
-    echo "Cancelled."
-  fi
-}
 # -----------------------------
 # -----------------------------
 # Legacy WSS cleanup helpers (creation/runtime removed in v12)
@@ -2921,10 +2772,8 @@ wss_remove_one() {
   fi
   systemctl disable --now "$(wss_service_name "$id")" >/dev/null 2>&1 || true
   rm -f "$file"
-  if validate_port "$port" && command -v iptables >/dev/null 2>&1; then
-    while iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; do iptables -D INPUT -p tcp --dport "$port" -j ACCEPT || break; done
-  fi
-  validate_port "$port" && command -v ufw >/dev/null 2>&1 && ufw delete allow "$port/tcp" >/dev/null 2>&1 || true
+  # Preserve untagged rules. The original owner cannot be verified.
+  # Preserve externally owned UFW entries, including possible SSH rules.
 }
 # Legacy v10 Vira cleanup helpers. v11 cannot create or start Vira tunnels.
 vira7_iface_name() { echo "vira7$1"; }
@@ -2945,9 +2794,7 @@ vira7_remove_one_tunnel() {
   [ -f "$file" ] && port="$(awk -F= '$1=="VIRA7_PORT" || $1=="port" {gsub(/[\047\042[:space:]]/, "", $2); print $2; exit}' "$file" 2>/dev/null || true)"
   systemctl disable --now "$(vira7_service_name "$id")" >/dev/null 2>&1 || true
   ip link delete "$ifc" >/dev/null 2>&1 || true
-  if validate_port "$port" && command -v iptables >/dev/null 2>&1; then
-    while iptables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null; do iptables -D INPUT -p udp --dport "$port" -j ACCEPT || break; done
-  fi
+  # Preserve untagged rules. The original owner cannot be verified.
   rm -f "$file"
   echo "[OK] Legacy Vira7 tunnel $id removed."
 }
@@ -2970,9 +2817,7 @@ viratcp_remove_one_tunnel() {
   [ -f "$file" ] && port="$(awk -F= '$1=="VIRATCP_PORT" || $1=="port" {gsub(/[\047\042[:space:]]/, "", $2); print $2; exit}' "$file" 2>/dev/null || true)"
   systemctl disable --now "$(viratcp_service_name "$id")" >/dev/null 2>&1 || true
   ip link delete "$ifc" >/dev/null 2>&1 || true
-  if validate_port "$port" && command -v iptables >/dev/null 2>&1; then
-    while iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; do iptables -D INPUT -p tcp --dport "$port" -j ACCEPT || break; done
-  fi
+  # Preserve untagged rules. The original owner cannot be verified.
   rm -f "$file"
   echo "[OK] Legacy ViraTCP tunnel $id removed."
 }
@@ -2987,8 +2832,449 @@ enable_ip_forward() {
   fi
 }
 # -----------------------------
-# Unified tunnel inventory / professional menus
-# -----------------------------
+# VXLAN Plus uses its own service executable, VNI space, names and saved state.
+VX_DIR=/etc/gretun-vxplus
+VX_BIN=/usr/local/libexec/gretun-vxplus
+VX_UNIT=/etc/systemd/system/gretun-vxplus@.service
+vx_ids() {
+  local f n
+  for f in "$VX_DIR"/*.meta; do
+    [[ -f $f ]] || continue
+    n=${f##*/}; n=${n%.meta}
+    validate_tunnel_id "$n" || return 1
+    echo "$n"
+  done | sort -n
+}
+vx_read() {
+  validate_tunnel_id "$1" || return 1
+  read -r vx_local vx_peer vx_role vx_port vx_mtu vx_q vx_tag < "$VX_DIR/$1.meta" || return 1
+  validate_ipv4 "$vx_local" && validate_ipv4 "$vx_peer" && [[ $vx_local != "$vx_peer" && $vx_role == [12] ]] &&
+    validate_port "$vx_port" && valid_mtu "$vx_mtu" && [[ $vx_q == fq || $vx_q == fq_codel ]] &&
+    [[ $vx_tag =~ ^gtvx-[a-f0-9]{20}$ ]] || return 1
+  vx_src="10.60.$1.$vx_role"; vx_dst="10.60.$1.$((3-vx_role))"
+}
+vx_save() {
+  local tmp
+  tmp=$(mktemp "$VX_DIR/.vx.XXXXXXXX") || return 1
+  printf '%s %s %s %s %s %s %s\n' "$vx_local" "$vx_peer" "$vx_role" "$vx_port" "$vx_mtu" "$vx_q" "$vx_tag" > "$tmp" &&
+    mv "$tmp" "$VX_DIR/$1.meta" || { rm -f "$tmp"; return 1; }
+}
+vx_check() {
+  python3 -I - "$1" "$vx_local" "$vx_peer" "$vx_port" "$vx_tag" <<'PYVX'
+import ipaddress as ip, json,subprocess as sp,sys
+n,a,b,p,tag=sys.argv[1:]
+def net(*args):return json.loads(sp.check_output(['ip','-j',*args]))
+def stop(msg):sys.exit('VXLAN Plus: '+msg)
+dev='vxplus'+n
+sub=ip.ip_network('10.60.'+n+'.0/30')
+links={x['ifname']:x for x in net('-d','link','show')}
+if dev in links:stop(dev+' already exists')
+for x in links.values():
+    info=x.get('linkinfo',{})
+    if info.get('info_kind')=='vxlan':
+        cfg=info.get('info_data',{})
+        if str(cfg.get('id'))==str(760000+int(n)) or str(cfg.get('port'))==p:
+            stop('VNI or UDP port used by '+x['ifname']+'. Check the selected ID and port.')
+addresses=net('-4','addr','show')
+assigned={}
+for x in addresses:
+    for item in x.get('addr_info',[]):
+        assigned[item['local']]=x['ifname']
+        if sub.overlaps(ip.ip_network(item['local']+'/'+str(item['prefixlen']),strict=False)):stop('subnet conflict on '+x['ifname'])
+if a not in assigned or b in assigned or ip.IPv4Address(b) in sub:stop('invalid endpoint pair')
+for row in net('-4','route','show','table','all'):
+    dst=row.get('dst','default')
+    if dst not in ('default','0.0.0.0/0') and sub.overlaps(ip.ip_network(dst,strict=False)): stop('route conflict '+dst)
+r=net('-4','route','get',b,'from',a)[0]
+uplink=r.get('dev')
+if uplink!=assigned[a] or links[uplink].get('linkinfo',{}).get('info_kind') in ('gre','ipip','vxlan','xfrm','wireguard','tun'):stop('select a direct uplink address')
+if int(p)<1024 or int(p)==4500 or sp.check_output(['ss','-H','-uan','sport','=',':'+p]).strip():stop('UDP port unavailable')
+print(uplink,min(1500,int(links[uplink]['mtu']))-50)
+PYVX
+}
+vx_owned() {
+  [[ -f /sys/class/net/$1/ifalias && $(cat "/sys/class/net/$1/ifalias") == "$vx_tag" ]]
+}
+vx_rules() {
+  local dev=$1
+  fw_rule "$dev" INPUT -p udp -s "$vx_peer" -d "$vx_local" --dport "$vx_port" &&
+  fw_rule "$dev" OUTPUT -p udp -s "$vx_local" -d "$vx_peer" --dport "$vx_port" &&
+  inner_rules "$dev" "$vx_dst"
+}
+vx_drop() (
+  local dev=vxplus$1
+  vx_read "$1" || exit 1
+  if ip link show dev "$dev" >/dev/null 2>&1; then
+    vx_owned "$dev" || { err_msg "Refusing foreign $dev"; exit 1; }
+    ip link del dev "$dev" || exit 1
+  fi
+  fw_remove "$dev"
+)
+vx_start() (
+  local n=$1 dev=vxplus$1 parent cap pair
+  vx_read "$n" || exit 1
+  exec 8>/run/gretun-vxplus.lock || exit 1
+  flock -w 20 8 || exit 1
+  if ip link show dev "$dev" >/dev/null 2>&1; then
+    vx_owned "$dev" || exit 1
+  else
+    pair=$(vx_check "$n") || exit 1
+    read -r parent cap <<< "$pair"
+    ((vx_mtu<=cap)) || { err_msg "Uplink MTU changed"; exit 1; }
+    ip link add name "$dev" alias "$vx_tag" type vxlan id "$((760000+n))" local "$vx_local" remote "$vx_peer" ttl 64 dev "$parent" dstport "$vx_port" nolearning || exit 1
+    if [[ -z $(cat "/sys/class/net/$dev/ifalias" 2>/dev/null) ]]; then
+      ip link set dev "$dev" alias "$vx_tag" || exit 1
+    fi
+    ip addr add "$vx_src/30" dev "$dev" || { vx_drop "$n"; exit 1; }
+  fi
+  vx_owned "$dev" || exit 1
+  ip link set dev "$dev" mtu "$vx_mtu" txqueuelen 1024 up || exit 1
+  gp_queue "$dev" "$vx_q" || warn_msg "Kernel queue unchanged"
+  vx_rules "$dev" || exit 1
+  ip -4 route get "$vx_dst" from "$vx_src" | grep -F " dev $dev " >/dev/null || exit 1
+)
+vx_watch() {
+  local n=$1 dev=vxplus$1
+  vx_read "$n" || return 1
+  while sleep 20; do
+    if ! tunnel_iface_is_up "$dev"; then
+      vx_start "$n" || return 1
+    elif ! vx_owned "$dev"; then return 1
+    fi
+  done
+}
+vx_service() {
+  local INSTALL_BIN=$VX_BIN tmp
+  install_manager_binary || return 1
+  tmp=$(mktemp "$VX_UNIT.XXXXXXXX") || return 1
+  cat > "$tmp" <<UNIT
+[Unit]
+Description=GRE-TUN VXLAN Plus %i
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+[Service]
+Type=simple
+ExecStartPre=/bin/bash $VX_BIN --vx-start %i
+ExecStart=/bin/bash $VX_BIN --vx-watch %i
+ExecStopPost=/bin/bash $VX_BIN --vx-drop %i
+Restart=on-failure
+RestartSec=15
+[Install]
+WantedBy=multi-user.target
+UNIT
+  chmod 644 "$tmp" && mv "$tmp" "$VX_UNIT" && systemctl daemon-reload
+}
+vx_remove() (
+  local n=$1 svc=gretun-vxplus@$1.service
+  vx_read "$n" || exit 1
+  systemctl disable --now "$svc" || exit 1
+  vx_drop "$n" || exit 1
+  rm -f "$VX_DIR/$n.meta"
+)
+vx_config() (
+  local n=$1 svc=gretun-vxplus@$1.service dev=vxplus$1 fresh=1 pair parent cap choice mtu old_mtu old_q
+  for tool in ip ss tc iptables python3 systemctl; do command -v "$tool" >/dev/null || { err_msg "Missing $tool"; exit 1; }; done
+  warn_msg "VXLAN Plus is unencrypted. Use only with a trusted peer."
+  if [[ -f $VX_DIR/$n.meta ]]; then
+    vx_read "$n" || exit 1
+    fresh=0; old_mtu=$vx_mtu; old_q=$vx_q
+    echo "Update $dev | $vx_src -> $vx_dst | UDP $vx_port"
+    confirm_yes "Keep endpoints and update only $dev (may interrupt this link)?" || exit 99
+    if ip link show dev "$dev" >/dev/null 2>&1; then vx_owned "$dev" || exit 1; fi
+    local LOCAL_PUBLIC_IP=$vx_local REMOTE_PUBLIC_IP=$vx_peer
+    cap=$(gp_ceiling) || exit 1
+    cap=$((cap-22))
+  else
+    prompt_role || exit $?
+    prompt_local_tunnel_ip || exit $?
+    prompt_remote_public_ip || exit $?
+    vx_role=$ROLE; vx_local=$LOCAL_PUBLIC_IP; vx_peer=$REMOTE_PUBLIC_IP
+    ui_read "Same UDP port on BOTH peers [$((42000+n)), 00=back]: " vx_port || exit 99
+    [[ $vx_port != 00 ]] || exit 99
+    vx_port=${vx_port:-$((42000+n))}
+    validate_port "$vx_port" || { err_msg "Invalid UDP port"; exit 1; }
+    vx_tag=$(python3 -I -c 'import secrets;print("gtvx-"+secrets.token_hex(10))') || exit 1
+    pair=$(vx_check "$n") || exit 1
+    read -r parent cap <<< "$pair"
+  fi
+  (( cap>=1280 )) || { err_msg "Insufficient uplink MTU"; exit 1; }
+  ui_read "1 Throughput (fq) | 2 Low latency (FQ-CoDel) [1, 00=back]: " choice || exit 99
+  case ${choice:-1} in 1) vx_q=fq ;; 2) vx_q=fq_codel ;; *) exit 99 ;; esac
+  vx_mtu=$cap
+  if command -v ping >/dev/null && gp_probe "$vx_local" "$vx_peer" 64; then
+    if mtu=$(gp_search "$vx_local" "$vx_peer" "$cap" -22); then vx_mtu=$mtu; fi
+  fi
+  echo "MTU $vx_mtu | Queue $vx_q | UDP $vx_port"
+  mkdir -p "$VX_DIR" || exit 1
+  vx_service || exit 1
+  vx_save "$n" || exit 1
+  if ! systemctl enable "$svc" || ! systemctl restart "$svc"; then
+    journalctl -u "$svc" -n 10 --no-pager || true
+    if ((fresh)); then
+      systemctl disable --now "$svc" && vx_drop "$n" && rm -f "$VX_DIR/$n.meta"
+    else
+      vx_mtu=$old_mtu; vx_q=$old_q
+      vx_save "$n" && systemctl restart "$svc" || err_msg "Check $svc"
+    fi
+    exit 1
+  fi
+  vx_read "$n" || exit 1
+  ok_msg "$dev | $vx_src -> $vx_dst | UDP $vx_port"
+  echo "Use menu 4 to test connectivity after both sides are configured."
+)
+
+
+# ESP-in-UDP / strongSwan and XFRM
+ESP_DIR=/etc/gretun-esp
+esp_ids() {
+  local f n
+  for f in "$ESP_DIR"/*.meta; do
+    [[ -f $f ]] || continue
+    n=${f##*/}; n=${n%.meta}
+    validate_tunnel_id "$n" || return 1
+    echo "$n"
+  done | sort -n
+}
+esp_status() {
+  local data
+  if (( $# == 2 )); then data=$2
+  else data="$(timeout 5 swanctl --list-sas 2>/dev/null)" || { echo sa-error; return 0; }; fi
+  awk -v name="gt-esp$1:" '
+    /^[^[:space:]]/ { matchname=($1==name); if(matchname && /ESTABLISHED/) ike=1 }
+    matchname && $1==name && /, INSTALLED,/ { count++ }
+    END { print (count>0) ? "active" : (ike ? "ike-only" : "pending") }
+  ' <<< "$data"
+}
+esp_read() {
+  validate_tunnel_id "$1" || return 1
+  read -r ep_local ep_peer ep_role < "$ESP_DIR/$1.meta" || return 1
+  validate_ipv4 "$ep_local" && validate_ipv4 "$ep_peer" && [[ $ep_role == [12] ]] || return 1
+  ep_src="10.40.$1.$ep_role"
+  ep_dst="10.40.$1.$((3-ep_role))"
+}
+esp_up() (
+  set -e
+  local n=$1 dev=espgt$1
+  esp_read "$n" || exit 1
+  modprobe xfrm_interface 2>/dev/null || true
+  if ip link show dev "$dev" >/dev/null 2>&1; then
+    [[ $(cat "/sys/class/net/$dev/ifalias") == "gretun-$dev" ]] || exit 1
+  else
+    ip link add "$dev" type xfrm if_id "$((54000+n))"
+    ip link set "$dev" alias "gretun-$dev"
+  fi
+  ip link set "$dev" mtu 1380 up
+  ip addr replace "$ep_src/30" dev "$dev"
+  fw_rule "$dev" INPUT -s "$ep_peer" -d "$ep_local" -p udp -m multiport --dports 500,4500
+  fw_rule "$dev" OUTPUT -s "$ep_local" -d "$ep_peer" -p udp -m multiport --dports 500,4500
+  inner_rules "$dev" "$ep_dst"
+)
+esp_down() {
+  local dev=espgt$1
+  if [[ -e /sys/class/net/$dev/ifalias && $(cat "/sys/class/net/$dev/ifalias") == "gretun-$dev" ]]; then
+    ip link del "$dev" || return 1
+  fi
+  fw_remove "$dev"
+}
+esp_remove() {
+  local n=$1
+  esp_read "$n" || return 1
+  systemctl disable --now "gretun-esp@$n.service" || return 1
+  esp_down "$n" || return 1
+  rm -f "/etc/swanctl/conf.d/gt-esp$n.conf" "$ESP_DIR/$n.meta" || return 1
+  swanctl --load-conns || return 1
+  swanctl --terminate --ike "gt-esp$n" --timeout 5 >/dev/null 2>&1 || true
+  swanctl --load-creds || return 1
+}
+# OpenVPN TCP point-to-point. Each end trusts only the other end's per-link CA.
+OT_DIR=/etc/gretun-tcp
+OT_BIN=/usr/local/lib/gretun/tcp-manager
+ot_ids() {
+  local f n
+  for f in "$OT_DIR"/*/meta; do
+    [[ -f $f ]] || continue
+    n=${f%/meta}; n=${n##*/}
+    validate_tunnel_id "$n" || return 1
+    echo "$n"
+  done | sort -n
+}
+ot_read() {
+  validate_tunnel_id "$1" || return 1
+  read -r ot_local ot_peer ot_role ot_port < "$OT_DIR/$1/meta" || return 1
+  validate_ipv4 "$ot_local" && validate_ipv4 "$ot_peer" && [[ $ot_role == [12] ]] && validate_port "$ot_port" || return 1
+  ot_src=10.70.$1.$ot_role; ot_dst=10.70.$1.$((3-ot_role))
+}
+ot_identity() (
+  set -e
+  cd "$1" || exit 1
+  local n=$2 role=$3 usage=clientAuth
+  if [[ $role == 2 ]]; then usage=serverAuth; fi
+  openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+    -subj "/CN=gtca-$n-$role" -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" -keyout ca.key -out public.pem || exit 1
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -subj "/CN=gt-$n-$role" -keyout local.key -out local.csr || exit 1
+  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=%s\n' "$usage" > ext || exit 1
+  openssl x509 -req -in local.csr -CA public.pem -CAkey ca.key -CAcreateserial -days 1825 -extfile ext -out local.pem || exit 1
+  rm -f ca.key public.srl ext local.csr || exit 1
+  openssl verify -CAfile public.pem local.pem
+)
+ot_code() {
+  echo "Public pairing code for the OTHER terminal (copy one line):"
+  openssl x509 -in "$1/public.pem" -outform DER | base64 -w0
+  echo
+}
+ot_render() {
+  local n=$1 kind=server
+  if [[ $ot_role == 2 ]]; then
+    kind=client
+    printf 'proto tcp4-server\nlport %s\ntls-server\ndh none\n' "$ot_port"
+  else
+    printf 'proto tcp4-client\nlport 0\nremote %s %s\ntls-client\nconnect-retry 2 15\nconnect-timeout 8\n' "$ot_peer" "$ot_port"
+  fi
+  cat <<CONF
+local $ot_local
+dev ovtcp$n
+dev-type tun
+topology p2p
+ifconfig $ot_src $ot_dst
+ca peer.pem
+cert local.pem
+key local.key
+remote-cert-tls $kind
+verify-x509-name gt-$n-$((3-ot_role)) name
+tls-version-min 1.2
+data-ciphers AES-128-GCM
+data-ciphers-fallback AES-128-GCM
+cipher AES-128-GCM
+allow-compression no
+socket-flags TCP_NODELAY
+tun-mtu 1500
+txqueuelen 1024
+persist-key
+up-delay
+ping 10
+ping-restart 60
+verb 3
+CONF
+}
+ot_rules() {
+  local dev=ovtcp$1
+  ot_read "$1" || return 1
+  if [[ $ot_role == 2 ]]; then
+    fw_rule "$dev" INPUT -p tcp -s "$ot_peer" -d "$ot_local" --dport "$ot_port" || return 1
+  else
+    fw_rule "$dev" OUTPUT -p tcp -s "$ot_local" -d "$ot_peer" --dport "$ot_port" || return 1
+  fi
+  inner_rules "$dev" "$ot_dst"
+}
+ot_unit() {
+  local INSTALL_BIN=$OT_BIN tmp unit=/etc/systemd/system/gretun-tcp@.service
+  install_manager_binary || return 1
+  tmp=$(mktemp "$unit.XXXXXX") || return 1
+  cat > "$tmp" <<UNIT || return 1
+[Unit]
+Description=GRE-TUN OpenVPN TCP %i
+Wants=network-online.target
+After=network-online.target ufw.service
+StartLimitIntervalSec=0
+[Service]
+Type=simple
+WorkingDirectory=$OT_DIR/%i
+ExecStartPre=/bin/bash $OT_BIN --tcp-fw %i
+ExecStart=$(command -v openvpn) --config tunnel.conf
+Restart=always
+RestartSec=4
+TimeoutStopSec=10
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+UNIT
+  chmod 644 "$tmp" && mv -f "$tmp" "$unit" && systemctl daemon-reload
+}
+ot_remove() (
+  local n=$1
+  ot_read "$n" || exit 1
+  systemctl disable --now "gretun-tcp@$n.service" || exit 1
+  fw_remove "ovtcp$n" || exit 1
+  rm -f "$OT_DIR/$n"/{meta,tunnel.conf,local.key,local.pem,public.pem,peer.pem} || exit 1
+  rmdir "$OT_DIR/$n"
+)
+ot_config() (
+  umask 077
+  local n=$1 dir=$OT_DIR/$1 stage='' svc=gretun-tcp@$1.service code choice ver
+  local ot_local ot_peer ot_src ot_dst ot_port ot_role
+  ensure_feature_dependencies "OpenVPN TCP" openvpn:openvpn openssl:openssl || exit 1
+  ver=$(openvpn --version | sed -n '1p') || exit 1
+  [[ $ver =~ ^OpenVPN\ 2\.([5-9]|[1-9][0-9]+)\. ]] || { err_msg "Requires OpenVPN >= 2.5"; exit 1; }
+  [[ -c /dev/net/tun ]] || { err_msg "Enable /dev/net/tun on this host"; exit 1; }
+  if [[ -f $dir/meta ]]; then
+    ot_read "$n" || exit 1
+    ot_code "$dir"
+    confirm_yes "Refresh this TCP service with saved keys and endpoints?" || exit 99
+    ot_unit || exit 1
+    ot_render "$n" > "$dir/tunnel.new" && mv "$dir/tunnel.new" "$dir/tunnel.conf" || exit 1
+  else
+    info_msg "Open both terminals. Use the same ID and TCP port. Exchange public codes."
+    prompt_role || exit $?
+    prompt_local_tunnel_ip || exit $?
+    prompt_remote_public_ip || exit $?
+    ot_role=$ROLE; ot_local=$LOCAL_PUBLIC_IP; ot_peer=$REMOTE_PUBLIC_IP
+    [[ $ot_local != "$ot_peer" ]] || { err_msg "Endpoints must differ"; exit 1; }
+    ui_read "Server TCP port [$((43000+n)), 00=back]: " ot_port || exit 99
+    [[ $ot_port != 00 ]] || exit 99
+    ot_port=${ot_port:-$((43000+n))}
+    validate_port "$ot_port" || { err_msg "Invalid TCP port"; exit 1; }
+    if [[ $ot_role == 2 && -n $(ss -H -ltn "sport = :$ot_port") ]]; then err_msg "TCP port busy"; exit 1; fi
+    if [[ -e $dir || -e /sys/class/net/ovtcp$n ]] || ! python3 -I - "$n" <<'PYOT'
+import ipaddress as ip,json,subprocess as sp,sys
+net=ip.ip_network("10.70."+sys.argv[1]+".0/30")
+for row in json.loads(sp.check_output(["ip","-j","-4","route","show","table","all"])):
+    dst=row.get("dst","default")
+    if dst!="default" and net.overlaps(ip.ip_network(dst,strict=False)):sys.exit(1)
+PYOT
+    then err_msg "Slot or subnet busy. Choose another ID."; exit 1; fi
+    install -d -m 700 "$OT_DIR" || exit 1
+    stage=$(mktemp -d "$OT_DIR/.new.XXXXXXXX") || exit 1
+    trap 'if [[ -n $stage ]]; then rm -rf -- "$stage"; fi' EXIT
+    ot_identity "$stage" "$n" "$ot_role" || exit 1
+    [[ -s $stage/local.pem && ! -e $stage/ca.key ]] || exit 1
+    ot_code "$stage"
+    while true; do
+      ui_read "Paste OTHER terminal public code (00=back): " code || exit 99
+      [[ $code != 00 ]] || exit 99
+      if ! printf '%s' "$code" | base64 -d | openssl x509 -inform DER -out "$stage/peer.pem" ||
+         [[ $(openssl x509 -in "$stage/peer.pem" -noout -subject -nameopt RFC2253) != "subject=CN=gtca-$n-$((3-ot_role))" ]] ||
+         ! openssl verify -check_ss_sig -CAfile "$stage/peer.pem" "$stage/peer.pem"; then
+        err_msg "Invalid code, role or ID. Paste again."; continue
+      fi
+      break
+    done
+    ot_src=10.70.$n.$ot_role; ot_dst=10.70.$n.$((3-ot_role))
+    printf '%s %s %s %s\n' "$ot_local" "$ot_peer" "$ot_role" "$ot_port" > "$stage/meta" || exit 1
+    ot_render "$n" > "$stage/tunnel.conf" || exit 1
+    ot_unit && mv -T "$stage" "$dir" || exit 1
+    stage=''
+  fi
+  systemctl enable "$svc" && systemctl restart "$svc" || { err_msg "Saved. Retry option 4 or remove via menu 2."; exit 1; }
+  sleep 1
+  if ! systemctl is-active --quiet "$svc"; then journalctl -u "$svc" -n 10 --no-pager; exit 1; fi
+  ok_msg "TCP $ot_port | ovtcp$n | $ot_src -> $ot_dst | Test via menu 4 after pairing."
+)
+
+
+ot_diag() {
+  local row n
+  build_tunnel_inventory && print_tunnel_inventory || return 1
+  ui_read "OpenVPN TCP row (00=back): " row || return 99
+  [[ $row != 00 ]] || return 99
+  [[ $row =~ ^[1-9][0-9]{0,3}$ && ${INV_TYPE[row-1]:-} == ovtcp ]] || { err_msg "Select a TCP row"; return 1; }
+  n=${INV_ID[row-1]}
+  ip -s link show "ovtcp$n" || true
+  journalctl -u "gretun-tcp@$n.service" -n 25 --no-pager
+}
+# Shared tunnel inventory and selection
 declare -a INV_TYPE INV_ID INV_IFACE INV_LOCAL INV_TARGET INV_LOCAL_PUBLIC INV_REMOTE_PUBLIC INV_STATE INV_DESC
 build_tunnel_inventory() {
   local TUNNEL_TYPE TUNNEL_ID TUN_IFACE TUN_KEY ROLE SERVER_ROLE LOCAL_PUBLIC_IP REMOTE_PUBLIC_IP
@@ -3020,7 +3306,11 @@ build_tunnel_inventory() {
     [ -n "$id" ] || continue
     ifc="$(greplus_iface "$id")"
     local_ip=""; target=""; local_pub=""; remote_pub=""; desc="GRE Plus"
-    if greplus_load_config "$id"; then
+    if legacy_moi "$id"; then
+      desc=MOI-old
+      load_values "$(greplus_config_file "$id")" || return 1
+      local_ip="$LOCAL_GREPLUS_IP"; target="$REMOTE_GREPLUS_IP"; local_pub="$LOCAL_PUBLIC_IP"; remote_pub="$REMOTE_PUBLIC_IP"
+    elif greplus_load_config "$id"; then
       local_ip="${LOCAL_GREPLUS_IP:-}"
       target="${REMOTE_GREPLUS_IP:-}"
       local_pub="${LOCAL_PUBLIC_IP:-}"
@@ -3045,27 +3335,121 @@ build_tunnel_inventory() {
     elif tunnel_iface_is_up "$ifc"; then state="active"; else state="inactive"; fi
     INV_TYPE+=("wireguard"); INV_ID+=("$id"); INV_IFACE+=("$ifc"); INV_LOCAL+=("$local_ip"); INV_TARGET+=("$target"); INV_LOCAL_PUBLIC+=("$local_pub"); INV_REMOTE_PUBLIC+=("$remote_pub"); INV_STATE+=("$state"); INV_DESC+=("$desc")
   done <<< "$ids"
+  local ot_local ot_peer ot_role ot_src ot_dst ot_port
+  ids=$(ot_ids) || return 1
+  for id in $ids; do
+    ot_read "$id" || return 1
+    state=pending
+    if ! systemctl is-active --quiet "gretun-tcp@$id.service"; then state=inactive
+    elif tunnel_iface_is_up "ovtcp$id" && ip -4 -o addr show dev "ovtcp$id" | grep -Fq "inet $ot_src "; then state=active; fi
+    INV_TYPE+=(ovtcp); INV_ID+=("$id"); INV_IFACE+=("ovtcp$id")
+    INV_LOCAL+=("$ot_src"); INV_TARGET+=("$ot_dst")
+    INV_LOCAL_PUBLIC+=("$ot_local"); INV_REMOTE_PUBLIC+=("$ot_peer")
+    INV_STATE+=("$state"); INV_DESC+=("OpenVPN TCP")
+  done
+  local ep_src ep_dst ep_local ep_peer ep_role esp_rows data="" query_ok=1
+  esp_rows=$(esp_ids) || return 1
+  if [[ -n $esp_rows ]]; then
+    data=$(timeout 5 swanctl --list-sas 2>/dev/null) || query_ok=0
+  fi
+  for id in $esp_rows; do
+    esp_read "$id" || { err_msg "Invalid ESP metadata: $id"; return 1; }
+    if ! tunnel_iface_is_up "espgt$id"; then state=no-link
+    elif (( ! query_ok )); then state=sa-error
+    else state=$(esp_status "$id" "$data"); fi
+    INV_TYPE+=(espudp); INV_ID+=("$id"); INV_IFACE+=("espgt$id"); INV_LOCAL+=("$ep_src"); INV_TARGET+=("$ep_dst"); INV_LOCAL_PUBLIC+=("$ep_local"); INV_REMOTE_PUBLIC+=("$ep_peer"); INV_STATE+=("$state"); INV_DESC+=(ESP-in-UDP)
+  done
+  local vx_local vx_peer vx_role vx_port vx_src vx_dst vx_mtu vx_tag vx_q
+  ids=$(vx_ids) || return 1
+  for id in $ids; do
+    vx_read "$id" || { err_msg "Invalid VXLAN Plus metadata: $id"; return 1; }
+    state=inactive
+    if tunnel_iface_is_up "vxplus$id" && vx_owned "vxplus$id"; then state=active; fi
+    INV_TYPE+=(vxplus); INV_ID+=("$id"); INV_IFACE+=("vxplus$id")
+    INV_LOCAL+=("$vx_src"); INV_TARGET+=("$vx_dst")
+    INV_LOCAL_PUBLIC+=("$vx_local"); INV_REMOTE_PUBLIC+=("$vx_peer")
+    INV_STATE+=("$state"); INV_DESC+=("VXLAN Plus")
+  done
+  inventory_sort
+}
+# Reorder every field using one permutation. Selection always uses the view's row.
+inventory_sort() {
+  local field i order_text
+  local -a order=() sorted=()
+  (( ${#INV_ID[@]} > 1 )) || return 0
+  order_text=$(
+    for i in "${!INV_ID[@]}"; do
+      printf '%s %s %s %s\n' "${INV_ID[i]}" "${INV_TYPE[i]}" "$i" "${INV_REMOTE_PUBLIC[i]:--}"
+    done | LC_ALL=C sort -k1,1n -k2,2 -k3,3n |
+      awk '{peer=$4; if(peer=="-" || peer=="") peer="unknown-" $3
+            if(!(peer in rank)) rank[peer]=++groups
+            print rank[peer], NR, $3}' |
+      sort -k1,1n -k2,2n | cut -d' ' -f3
+  ) || return 1
+  mapfile -t order <<< "$order_text"
+  (( ${#order[@]} == ${#INV_ID[@]} )) || return 1
+  for field in INV_TYPE INV_ID INV_IFACE INV_LOCAL INV_TARGET INV_LOCAL_PUBLIC INV_REMOTE_PUBLIC INV_STATE INV_DESC; do
+    local -n values="$field"
+    sorted=()
+    for i in "${order[@]}"; do sorted+=("${values[i]}"); done
+    values=("${sorted[@]}")
+  done
 }
 print_tunnel_inventory() {
-  local count="${#INV_TYPE[@]}"
-  if [ "$count" -eq 0 ]; then
-    warn_msg "No saved or active tunnels found."
-    return 1
+  local mode=${1:-full} width i row peer last='' label tint state ink n=0 src dst
+  local -a rows=()
+  (( ${#INV_ID[@]} )) || { warn_msg "No saved tunnels."; return 1; }
+  if (( $# )); then shift; fi
+  rows=("$@")
+  if (( ! ${#rows[@]} )); then
+    for i in "${!INV_ID[@]}"; do rows+=("$((i+1))"); done
   fi
-  echo -e "${C_BOLD}${C_WHITE}Existing tunnels:${C_RESET}"
-  printf "${C_DIM}%4s  %-11s %-4s %-10s %-15s %-15s %-15s %-8s${C_RESET}\n" "No" "Type" "ID" "Interface" "Local-Pub" "Remote-Pub" "Remote-Tun" "State"
-  printf "${C_DIM}%s${C_RESET}\n" "------------------------------------------------------------------------------------------------------------"
-  local i idx type id ifc state color target local_pub remote_pub
-  for i in "${!INV_TYPE[@]}"; do
-    idx=$((i + 1))
-    type="${INV_TYPE[$i]}"; id="${INV_ID[$i]}"; ifc="${INV_IFACE[$i]}"; state="${INV_STATE[$i]}"
-    target="${INV_TARGET[$i]:-N/A}"
-    local_pub="${INV_LOCAL_PUBLIC[$i]:-N/A}"
-    remote_pub="${INV_REMOTE_PUBLIC[$i]:-N/A}"
-    if [ "$state" = "active" ]; then color="$C_GREEN"; else color="$C_YELLOW"; fi
-    printf "%4s  %-11s %-4s %-10s %-15s %-15s %-15s ${color}%-8s${C_RESET}\n" "$idx" "$type" "$id" "$ifc" "$local_pub" "$remote_pub" "$target" "$state"
+  width=$(ui_width)
+  printf '%b[Row]%b  Select    %b#ID  Tunnel ID%b\n' "$C_BOLD$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+  for row in "${rows[@]}"; do
+    i=$((row-1))
+    peer=${INV_REMOTE_PUBLIC[i]:--}
+    if [[ $peer != "$last" || $peer == - ]]; then
+      [[ $peer != - ]] || peer="Unknown peer (${INV_IFACE[i]})"
+      printf '\n%bRemote  %b%s%b\n' "$C_CYAN" "$C_BOLD" "$peer" "$C_RESET"
+      last=$peer
+    fi
+    case ${INV_TYPE[i]} in
+      gre) label=GRE; tint=$C_WHITE ;;
+      greplus) label='GRE Plus'; tint=$C_BLUE ;;
+      ovtcp) label=TCP-OVPN; tint=$C_MAGENTA ;;
+      espudp) label=ESP-old; tint=$C_MAGENTA ;;
+      vxplus) label='VX Plus'; tint=$C_CYAN ;;
+      wireguard) label=WireGuard; tint=$C_GREEN ;;
+      *) label=${INV_TYPE[i]}; tint=$C_WHITE ;;
+    esac
+    if [[ ${INV_DESC[i]} == MOI-old ]]; then label=MOI-old; tint=$C_YELLOW; fi
+    state=${INV_STATE[i]^^}
+    # Speed test results follow the selected rows, including skipped tests.
+    if [[ $mode == speed ]]; then state=${results[n]:-NOT-RUN}; fi
+    n=$((n+1))
+    case $state in
+      ACTIVE) state=UP; ink=$C_GREEN ;;
+      INACTIVE) state=DOWN; ink=$C_RED ;;
+      OK) ink=$C_GREEN ;;
+      NO-LINK|SA-ERROR|FAILED*) ink=$C_RED ;;
+      *) ink=$C_YELLOW ;;
+    esac
+    src=${INV_LOCAL[i]%%/*}; dst=${INV_TARGET[i]%%/*}
+    if ((width < 54)); then
+      printf '%b[%s]%b %b%s%b %b#%s%b %s ' "$C_BOLD$C_YELLOW" "$row" "$C_RESET" "$tint" "$label" "$C_RESET" "$C_DIM" "${INV_ID[i]}" "$C_RESET" "${dst:--}"
+    else
+      printf '%b%-6s%b%b%-10s%b%b%-5s%b' "$C_BOLD$C_YELLOW" "[$row]" "$C_RESET" "$tint" "$label" "$C_RESET" "$C_DIM" "#${INV_ID[i]}" "$C_RESET"
+      if [[ $mode != ping ]]; then
+        if ((width >= 110)); then printf '%b%-16s%b' "$C_DIM" "${INV_LOCAL_PUBLIC[i]:--}" "$C_RESET"; fi
+        if ((width >= 94)); then printf '%-16s' "${INV_IFACE[i]}"; fi
+        if ((width >= 71)); then printf '%b%15s -> %b' "$C_DIM" "${src:--}" "$C_RESET"; fi
+      fi
+      printf '%-16s' "${dst:--}"
+    fi
+    printf '%b%s%b\n' "$ink" "$state" "$C_RESET"
   done
-  echo
+  ui_line
 }
 remove_inventory_item() {
   local index="$1"
@@ -3075,20 +3459,13 @@ remove_inventory_item() {
   case "$type" in
     gre) gre_remove_one_tunnel "$id" ;;
     greplus) greplus_remove_one_tunnel "$id" ;;
+    ovtcp) ot_remove "$id" ;;
+    vxplus) vx_remove "$id" ;;
+    espudp) esp_remove "$id" ;;
     wireguard) wg_remove_one_tunnel "$id" ;;
   esac
 }
-ping_inventory_item() {
-  local index="$1"
-  local i=$((index - 1))
-  local type="${INV_TYPE[$i]}"
-  local id="${INV_ID[$i]}"
-  case "$type" in
-    gre) test_gre_tunnel_ping "$id" ;;
-    greplus) test_greplus_tunnel_ping "$id" ;;
-    wireguard) test_wg_tunnel_ping "$id" ;;
-  esac
-}
+
 # Return 0 if the current selected row list contains a tunnel by type/id.
 selection_has_type_id() {
   local want_type="$1"
@@ -3231,6 +3608,14 @@ menu_config_tunnel() (
   show_header "Create / Update Tunnel"
   ask_tunnel_type || return $?
   prompt_tunnel_id "Tunnel number [1-254, 00=back]: " || return $?
+  if [[ $SELECTED_TUNNEL_TYPE == vxplus ]]; then
+    run_maintenance_action vx_config "$TUNNEL_ID"
+    return $?
+  fi
+  if [[ $SELECTED_TUNNEL_TYPE == ovtcp ]]; then
+    run_maintenance_action ot_config "$TUNNEL_ID"
+    return $?
+  fi
   local id="$TUNNEL_ID" type="$SELECTED_TUNNEL_TYPE" file digest choice policy edit_action=new
   case "$type" in
     gre) file="$(gre_config_file "$id")"
@@ -3241,16 +3626,16 @@ menu_config_tunnel() (
   if [[ -f $file ]]; then
     digest="$(sha256sum "$file")" || return 1
     echo "Saved $type tunnel $id"
-    echo "1) Update - keep role and IPs"
-    echo "2) Recreate - ask for role and IPs again (interrupts traffic)"
-    [[ $type != wireguard ]] || echo "3) Edit peer settings / complete pending setup"
-    read -rp "Choose [00=back]: " choice || return 99
+    ui_option 1 "Update and keep role and IPs"
+    ui_option 2 "Recreate (interrupts traffic)" "$C_YELLOW"
+    [[ $type != wireguard ]] || ui_option 3 "Edit peer or complete pending setup"
+    ui_read "Choose [00=back]: " choice || return 99
     case "$choice" in
       1)
         if [[ $type == greplus ]]; then
           echo "1) Low latency (FQ-CoDel)   2) Throughput (fq)   3) Keep current queue"
           echo "Changing queue can drop queued packets. MTU will be tested automatically."
-          read -rp "Profile [Enter=1, 00=back]: " policy || return 99
+          ui_read "Profile [Enter=1, 00=back]: " policy || return 99
           case "${policy:-1}" in 1) policy=latency ;; 2) policy=throughput ;; 3) policy=keep ;; *) return 99 ;; esac
           run_maintenance_action gp_live_update "$id" "$digest" "$policy"
           return $?
@@ -3270,30 +3655,19 @@ menu_config_tunnel() (
     greplus) greplus_menu_config_tunnel ;;
   esac
 )
-status_check() {
-  show_header "Tunnel Status"
-  ask_tunnel_type || return
-  case "$SELECTED_TUNNEL_TYPE" in
-    gre) gre_status_check ;;
-    greplus) greplus_list_tunnels ;;
-    wireguard) wg_status_check ;;
-  esac
-}
+
 remove_tun() {
   show_header "Remove Tunnel"
-  build_tunnel_inventory
-  print_tunnel_inventory || return
-  echo -e "${C_RED}${C_BOLD}88) remove ALL tunnels${C_RESET}"
-  echo "Select one or more tunnel row numbers from the list."
-  echo "Examples: 1 2 5  OR  1,2,5"
-  echo "Use 88 to remove everything. Use 00 to return to main menu."
-  echo
-  local selected normalized token count idx i phase failures=0
-  read -rp "Choose tunnel(s) to remove [number(s)/88/00]: " selected
+  build_tunnel_inventory || return 1
+  print_tunnel_inventory full || return 1
+  echo "Enter [Row] numbers only, e.g. 1,3.  00 Back"
+  warn_msg "Type ALL to remove all tunnels."
+  local selected idx i phase failures=0
+  ui_read "Rows to remove: " selected || return 99
   if is_main_menu_token "$selected"; then return_main_msg; return 99; fi
-  if [ "$selected" = "88" ]; then
+  if [[ $selected == ALL ]]; then
     echo
-    echo -e "${C_RED}${C_BOLD}WARNING:${C_RESET} this will remove ALL managed GRE, GRE Plus, and WireGuard tunnels."
+    echo -e "${C_RED}${C_BOLD}WARNING:${C_RESET} this will remove ALL managed GRE, GRE Plus, VXLAN Plus, OpenVPN TCP, WireGuard and any legacy tunnels."
     if ! confirm_yes "Are you sure?"; then
       echo "Cancelled."
       return
@@ -3306,55 +3680,31 @@ remove_tun() {
     while IFS= read -r id; do [ -n "$id" ] || continue; greplus_remove_one_tunnel "$id" || return 1; done <<< "$ids"
     ids="$(gre_collect_ids || true)"
     while IFS= read -r id; do [ -n "$id" ] || continue; gre_remove_one_tunnel "$id" || return 1; done <<< "$ids"
+    for id in $(ot_ids); do ot_remove "$id" || return 1; done
+    for id in $(vx_ids); do vx_remove "$id" || return 1; done
+    for id in $(esp_ids); do esp_remove "$id" || return 1; done
     ok_msg "All tunnels removed."
     return
   fi
-  normalized="$(printf '%s' "$selected" | tr ',' ' ')"
-  count="${#INV_TYPE[@]}"
-  local -a SELECTED_INDEXES=()
-  local seen=" "
-  local -a chosen_tokens=()
-  read -ra chosen_tokens <<< "$normalized"
-  for token in "${chosen_tokens[@]}"; do
-    if ! [[ "$token" =~ ^[1-9][0-9]*$ ]]; then
-      err_msg "Invalid selection: $token"
-      return
-    fi
-    if [ "$token" -lt 1 ] || [ "$token" -gt "$count" ]; then
-      err_msg "Tunnel row number out of range: $token"
-      return
-    fi
-    # de-duplicate while preserving user's order.
-    if [[ "$seen" != *" $token "* ]]; then
-      SELECTED_INDEXES+=("$token")
-      seen+="$token "
-    fi
-  done
-  if [ "${#SELECTED_INDEXES[@]}" -eq 0 ]; then
-    err_msg "No tunnel selected."
-    return
-  fi
-  if ! remove_selection_dependency_guard "${SELECTED_INDEXES[@]}"; then
+  local -a SELECTED_ROWS=()
+  [[ $selected != 0 ]] || { err_msg "Select individual rows."; return 1; }
+  parse_tunnel_rows "$selected" "${#INV_ID[@]}" safe || return 1
+  if ! remove_selection_dependency_guard "${SELECTED_ROWS[@]}"; then
     echo
     err_msg "Removal stopped to avoid breaking dependent tunnels."
     echo "Tip: if you really want to remove the transport tunnel too, select its WireGuard row together with it."
     return 1
   fi
   echo
-  echo -e "${C_BOLD}${C_WHITE}Selected tunnel(s) for removal:${C_RESET}"
-  for idx in "${SELECTED_INDEXES[@]}"; do
-    i=$((idx - 1))
-    printf "  - row %s: %s tunnel %s (%s) -> remote %s
-"       "$idx" "${INV_TYPE[$i]}" "${INV_ID[$i]}" "${INV_IFACE[$i]}" "${INV_TARGET[$i]:-N/A}"
-  done
-  echo
+  printf '%bREMOVE  %s selected%b\n' "$C_BOLD$C_RED" "${#SELECTED_ROWS[@]}" "$C_RESET"
+  print_tunnel_inventory confirm "${SELECTED_ROWS[@]}" || return 1
   if ! confirm_yes "Remove selected tunnel(s) completely?"; then
     echo "Cancelled."
     return
   fi
   # Remove in dependency-safe order: WireGuard before its GRE transport.
-  for phase in wireguard greplus gre; do
-    for idx in "${SELECTED_INDEXES[@]}"; do
+  for phase in wireguard greplus gre espudp ovtcp vxplus; do
+    for idx in "${SELECTED_ROWS[@]}"; do
       i=$((idx - 1))
       if [ "${INV_TYPE[$i]}" = "$phase" ]; then
         echo
@@ -3372,163 +3722,35 @@ remove_tun() {
 }
 list_saved_tunnels() {
   show_header "Saved / Active Tunnels"
-  echo "Active means link UP. Use option 4 to test connectivity."
-  build_tunnel_inventory || return 1
-  print_tunnel_inventory
+  build_tunnel_inventory && print_tunnel_inventory full || return 1
+  echo "UP: link up. Use Ping to verify connectivity."
+  echo "Use menu 4 to check reachability."
 }
-ping4_target() {
-  local label="$1"
-  local target_ip="$2"
-  local bind_if="${3:-}"
-  if [ -z "${target_ip:-}" ]; then
-    echo "[SKIP] $label: remote IP is empty"
-    return 1
-  fi
-  target_ip="${target_ip%%/*}"
-  echo
-  echo "============================================================"
-  echo "Testing: $label"
-  echo "Target : $target_ip"
-  if [ -n "$bind_if" ]; then
-    echo "Command: ping -I $bind_if -c 4 -W 2 $target_ip"
-  else
-    echo "Command: ping -c 4 -W 2 $target_ip"
-  fi
-  echo "------------------------------------------------------------"
-  if [ -n "$bind_if" ]; then
-    if ping -I "$bind_if" -c 4 -W 2 "$target_ip"; then
-      echo "[OK] $label ping success"
-      return 0
-    fi
-  else
-    if ping -c 4 -W 2 "$target_ip"; then
-      echo "[OK] $label ping success"
-      return 0
-    fi
-  fi
-  echo "[FAIL] $label ping failed"
-  return 1
-}
-test_gre_tunnel_ping() {
-  local id="$1" ifc svc
-  if ! gre_load_config "$id"; then
-    echo "[SKIP] GRE tunnel $id: no saved config"
-    return 1
-  fi
-  local target="${REMOTE_GRE_IP:-}"
-  if [ -z "$target" ] && [ -n "${ROLE:-}" ]; then
-    target="$(gre_remote_inner_ip_for_role "$id" "$ROLE")"
-  fi
-  ifc="$(gre_iface "$id")"
-  svc="$(gre_service_name "$id")"
-  if ! tunnel_iface_is_up "$ifc"; then
-    echo "[REPAIR] $ifc is inactive; restarting its self-healing service..."
-    if command -v systemctl >/dev/null 2>&1; then
-      systemctl restart "$svc" >/dev/null 2>&1 || gre_service_start "$id" || true
-    else
-      gre_service_start "$id" || true
-    fi
-    sleep 2
-  fi
-  ping4_target "GRE tunnel $id ($ifc) remote inner IP" "$target" "$ifc"
-}
-test_greplus_tunnel_ping() {
-  local id="$1" ifc svc target
-  if ! greplus_load_config "$id"; then
-    echo "[SKIP] GRE Plus tunnel $id: no saved config"
-    return 1
-  fi
-  target="${REMOTE_GREPLUS_IP:-}"
-  ifc="$(greplus_iface "$id")"
-  svc="$(greplus_service_name "$id")"
-  if ! tunnel_iface_is_up "$ifc"; then
-    echo "[REPAIR] $ifc is inactive; restarting its independent service..."
-    systemctl restart "$svc" >/dev/null 2>&1 || greplus_create_tunnel 0 || true
-    sleep 2
-  fi
-  ping4_target "GRE Plus tunnel $id ($ifc) remote inner IP" "$target" "$ifc"
-}
-test_wg_tunnel_ping() {
-  local id="$1"
-  if ! wg_load_meta "$id"; then
-    echo "[SKIP] WireGuard tunnel $id: no saved metadata"
-    return 1
-  fi
-  if [ -z "${REMOTE_WG_PUBLIC_KEY:-}" ]; then
-    echo "[SKIP] WireGuard tunnel $id: pending peer public key"
-    return 1
-  fi
-  if ! tunnel_iface_is_up "$(wg_iface_name "$id")"; then
-    echo "[REPAIR] WireGuard $id is inactive; repairing its saved transport/config/service..."
-    wg_restart_one_tunnel "$id" || return 1
-    wg_load_meta "$id" || return 1
-  fi
-  ping4_target "WireGuard tunnel $id ($(wg_iface_name "$id")) remote inner IP" "${REMOTE_WG_IP:-}" "$(wg_iface_name "$id")"
-}
-test_one_tunnel_ping_menu() {
-  show_header "Test One Tunnel"
-  ask_tunnel_type || return
-  echo
-  prompt_tunnel_id "Enter tunnel number to test [1-254]: " || return
-  case "$SELECTED_TUNNEL_TYPE" in
-    gre) test_gre_tunnel_ping "$TUNNEL_ID" ;;
-    greplus) test_greplus_tunnel_ping "$TUNNEL_ID" ;;
-    wireguard) test_wg_tunnel_ping "$TUNNEL_ID" ;;
-  esac
-}
-test_all_tunnels_ping() {
-  show_header "Test All Tunnels"
-  local ids id total=0 ok=0 fail=0
-  echo "Testing all saved GRE tunnels..."
-  ids="$(gre_collect_ids || true)"
-  while IFS= read -r id; do
-    [ -n "$id" ] || continue
-    total=$((total + 1))
-    if test_gre_tunnel_ping "$id"; then ok=$((ok + 1)); else fail=$((fail + 1)); fi
-  done <<< "$ids"
-  echo
-  echo "Testing all saved GRE Plus tunnels..."
-  ids="$(greplus_collect_ids || true)"
-  while IFS= read -r id; do
-    [ -n "$id" ] || continue
-    total=$((total + 1))
-    if test_greplus_tunnel_ping "$id"; then ok=$((ok + 1)); else fail=$((fail + 1)); fi
-  done <<< "$ids"
-  echo
-  echo "Testing all saved WireGuard tunnels..."
-  ids="$(wg_collect_ids || true)"
-  while IFS= read -r id; do
-    [ -n "$id" ] || continue
-    total=$((total + 1))
-    if test_wg_tunnel_ping "$id"; then ok=$((ok + 1)); else fail=$((fail + 1)); fi
-  done <<< "$ids"
-  echo
-  echo "============================================================"
-  echo "Ping test summary: total=$total ok=$ok failed_or_skipped=$fail"
-  echo "============================================================"
-}
-# Select inventory rows, not tunnel IDs (GRE/GRE Plus/WG may share the same ID).
-speed_test_parse_selection() {
+
+parse_tunnel_rows() {
   local raw="${1:-}" count="${2:-0}" token number
   local -a tokens=()
   local -A seen=()
-  SPEED_TEST_SELECTION=()
+  SELECTED_ROWS=()
   raw="${raw//,/ }"
   read -r -a tokens <<< "$raw"
   [ "${#tokens[@]}" -gt 0 ] && [ "$count" -gt 0 ] || { err_msg "No tunnel rows selected."; return 1; }
-  if [ "${#tokens[@]}" -eq 1 ] && [ "${tokens[0]}" = 0 ]; then
-    for ((number=1;number<=count;number++)); do SPEED_TEST_SELECTION+=("$number"); done
+  if [[ ${3:-} != safe && ${#tokens[@]} == 1 && ${tokens[0]} == 0 ]]; then
+    for ((number=1;number<=count;number++)); do SELECTED_ROWS+=("$number"); done
     return 0
   fi
   for token in "${tokens[@]}"; do
-    [[ "$token" =~ ^[0-9]{1,9}$ ]] || { SPEED_TEST_SELECTION=(); err_msg "Invalid row: $token"; return 1; }
+    [[ "$token" =~ ^[0-9]{1,9}$ ]] || { SELECTED_ROWS=(); err_msg "Invalid row: $token"; return 1; }
     number="$((10#$token))"
     [ "$number" -ge 1 ] && [ "$number" -le "$count" ] || {
-      SPEED_TEST_SELECTION=(); err_msg "Row $token is outside the list. Use 0 alone for ALL."; return 1;
+      SELECTED_ROWS=(); err_msg "Row $token is outside the list. Check the row number."; return 1;
     }
     if [ -z "${seen[$number]+x}" ]; then
-      SPEED_TEST_SELECTION+=("$number"); seen[$number]=1
+      seen[$number]=1
     fi
+  done
+  for ((number=1;number<=count;number++)); do
+    if [[ -n ${seen[$number]+x} ]]; then SELECTED_ROWS+=("$number"); fi
   done
 }
 speed_test_restore_int_trap() {
@@ -3538,7 +3760,7 @@ speed_test_restore_int_trap() {
 }
 speed_test_outside_server() (
   local rc=0 saved_int interrupted=0
-  # One listener accepts every GRE/GRE Plus/WG inner address; do not bind to a single tunnel.
+  # One listener accepts every tunnel address; do not bind to a single tunnel.
   local test_owner="test-$BASHPID"
   trap 'fw_remove "$test_owner" || warn_msg "Check test rules"' EXIT
   iperf3_prepare_firewall "$test_owner" || return 1
@@ -3591,11 +3813,11 @@ tunnel_speed_test_menu() {
   show_header "Tunnel Throughput Speed Test"
   local role selected duration row idx ifc local_ip target rc saved_int interrupted=0
   local ok=0 failed=0 skipped=0 completed=0
-  local -a results=() connect_options=() command=()
-  echo "Select this server's location:"
-  echo "1) Iran (test selected tunnels)"
-  echo "2) Kharej/outside (keep speed-test server running)"
-  read -rp "Choose [1-2] (00=menu): " role || return 99
+  local -a SELECTED_ROWS=() results=() connect_options=() command=()
+  ui_group "Server role"
+  ui_option 1 "Iran / run tests"
+  ui_option 2 "Kharej / start test server"
+  ui_read "Choose [1-2] (00=menu): " role || return 99
   if is_main_menu_token "$role"; then return_main_msg; return 99; fi
   case "$role" in
     2)
@@ -3606,15 +3828,15 @@ tunnel_speed_test_menu() {
     1) ;;
     *) err_msg "Invalid role."; return 1 ;;
   esac
-  build_tunnel_inventory
+  build_tunnel_inventory || return 1
   print_tunnel_inventory || return 1
-  echo "Select ONE or MORE row numbers: 1 2 3  /  1,2,3,  /  2"
-  echo "0) Test ALL listed tunnels"
-  echo "Selected rows are tested in your order, once each."
-  read -rp "Tunnel rows (00=menu): " selected || return 99
+  echo "Choose rows, e.g. 1,3 or 1 3."
+  ui_option 0 "Test all listed tunnels"
+  echo "Tests follow the table order. Duplicate rows are ignored."
+  ui_read "Tunnel rows (00=menu): " selected || return 99
   if is_main_menu_token "$selected"; then return_main_msg; return 99; fi
-  speed_test_parse_selection "$selected" "${#INV_TYPE[@]}" || return 1
-  read -rp "Duration per tunnel in seconds [10] (00=menu): " duration || return 99
+  parse_tunnel_rows "$selected" "${#INV_TYPE[@]}" || return 1
+  ui_read "Duration per tunnel in seconds [10] (00=menu): " duration || return 99
   if is_main_menu_token "$duration"; then return_main_msg; return 99; fi
   duration="${duration:-10}"
   [[ "$duration" =~ ^[0-9]{1,4}$ ]] && [ "$((10#$duration))" -ge 1 ] && [ "$((10#$duration))" -le 3600 ] || {
@@ -3624,17 +3846,27 @@ tunnel_speed_test_menu() {
   ensure_feature_dependencies "speed-test" "iperf3:iperf3" "timeout:coreutils" || return 1
   if iperf3 --help 2>&1 | grep -q -- '--connect-timeout'; then connect_options=(--connect-timeout 5000); fi
   echo "Keep the outside speed-test server running. These client tests stop automatically."
-  echo "TCP upload from Iran, 4 parallel streams, $duration seconds per tunnel."
+  local direction leg
+  local -a legs=() opts=()
+  ui_read "1 Iran -> Kharej | 2 Reverse | 3 Both [1, 00=back]: " direction || return 99
+  case ${direction:-1} in
+    1) legs=(upload) ;;
+    2) legs=(download) ;;
+    3) legs=(upload download) ;;
+    00) return 99 ;;
+    *) err_msg "Invalid direction"; return 1 ;;
+  esac
+  echo "TCP | 4 streams | $duration seconds per direction"
   saved_int="$(trap -p INT)"
   trap 'interrupted=1' INT
-  for row in "${SPEED_TEST_SELECTION[@]}"; do
+  for row in "${SELECTED_ROWS[@]}"; do
     [ "$interrupted" -eq 0 ] || break
     idx=$((row - 1)); ifc="${INV_IFACE[$idx]:-}"
     local_ip="${INV_LOCAL[$idx]:-}"; local_ip="${local_ip%%/*}"
     target="${INV_TARGET[$idx]:-}"; target="${target%%/*}"
     echo
     echo "============================================================"
-    echo "[$((completed + 1))/${#SPEED_TEST_SELECTION[@]}] row $row | ${INV_TYPE[$idx]} ID ${INV_ID[$idx]} | $ifc"
+    echo "[$((completed + 1))/${#SELECTED_ROWS[@]}] row $row | ${INV_TYPE[$idx]} ID ${INV_ID[$idx]} | $ifc"
     echo "Local: ${local_ip:-missing} -> Remote: ${target:-missing}"
     if [ "${INV_STATE[$idx]:-}" = pending-key ] || ! validate_ipv4 "$local_ip" || ! validate_ipv4 "$target" || ! tunnel_iface_is_up "$ifc"; then
       warn_msg "Skipped: interface is down/pending or a tunnel IP is missing."
@@ -3642,9 +3874,15 @@ tunnel_speed_test_menu() {
       continue
     fi
     command=(iperf3 -4 -c "$target" -B "$local_ip" -p 5201 -t "$duration" -P 4 "${connect_options[@]}")
-    printf 'Command: '; printf '%q ' "${command[@]}"; printf '\n'
+
     rc=0
-    if loaded_test "$ifc" "$target" "$duration" "${command[@]}"; then :; else rc=$?; fi
+    for leg in "${legs[@]}"; do
+      opts=()
+      if [[ $leg == download ]]; then opts=(-R); echo "Kharej -> Iran"; else echo "Iran -> Kharej"; fi
+      if loaded_test "$ifc" "$target" "$duration" "${command[@]}" "${opts[@]}"; then :
+      else rc=$?; break; fi
+      if ((interrupted)); then break; fi
+    done
     completed=$((completed + 1))
     if [ "$interrupted" -eq 1 ] || [ "$rc" -eq 130 ]; then
       results+=("INTERRUPTED")
@@ -3659,14 +3897,9 @@ tunnel_speed_test_menu() {
   done
   speed_test_restore_int_trap "$saved_int"
   echo
-  echo "Speed test summary"
-  printf '%4s  %-11s %-4s %-12s %s\n' "Row" "Type" "ID" "Interface" "Result"
-  local n
-  for n in "${!SPEED_TEST_SELECTION[@]}"; do
-    row="${SPEED_TEST_SELECTION[$n]}"; idx=$((row - 1))
-    printf '%4s  %-11s %-4s %-12s %s\n' "$row" "${INV_TYPE[$idx]}" "${INV_ID[$idx]}" "${INV_IFACE[$idx]}" "${results[$n]:-NOT-RUN}"
-  done
-  echo "Selected=${#SPEED_TEST_SELECTION[@]} completed=$completed ok=$ok failed=$failed skipped=$skipped"
+  ui_group "Speed test summary"
+  print_tunnel_inventory speed "${SELECTED_ROWS[@]}"
+  echo "Selected=${#SELECTED_ROWS[@]} completed=$completed ok=$ok failed=$failed skipped=$skipped"
   echo "Iran client tests finished. The outside server remains running until you close it."
   return 0
 }
@@ -3699,34 +3932,49 @@ iperf3_prepare_firewall() {
   done
   return 0
 }
-test_tunnels_menu() {
-  show_header "Tunnel Ping Test"
-  build_tunnel_inventory
-  print_tunnel_inventory || return
-  echo -e "${C_GREEN}${C_BOLD}0) ping ALL tunnels${C_RESET}"
-  echo "Select a tunnel number from the list, or 0 to ping all."
-  echo
-  read -rp "Choose tunnel to ping [0/list number] (00=menu): " selected
-  if is_main_menu_token "$selected"; then return_main_msg; return 99; fi
-  if [ "$selected" = "0" ]; then
-    local i total ok fail
-    total="${#INV_TYPE[@]}"; ok=0; fail=0
-    for i in "${!INV_TYPE[@]}"; do
-      if ping_inventory_item "$((i + 1))"; then ok=$((ok + 1)); else fail=$((fail + 1)); fi
-    done
-    echo
-    echo -e "${C_BOLD}Ping summary:${C_RESET} total=$total ok=${C_GREEN}$ok${C_RESET} failed_or_skipped=${C_RED}$fail${C_RESET}"
-    return
+# Tests do not restart services or alter routes.
+ping_inventory_item() {
+  local i=$(($1-1)) dst src dev bind route
+  dst=${INV_TARGET[i]%%/*}; src=${INV_LOCAL[i]%%/*}; dev=${INV_IFACE[i]}
+  if [[ ${INV_STATE[i]} == pending-key ]] || ! validate_ipv4 "$dst" || ! tunnel_iface_is_up "$dev"; then
+    warn_msg "Skipped (check link and peer)"
+    return 2
   fi
-  if ! [[ "$selected" =~ ^[0-9]+$ ]] || [ "$selected" -lt 1 ] || [ "$selected" -gt "${#INV_TYPE[@]}" ]; then
-    err_msg "Invalid selection."
-    return
+  bind="$dev"
+  if [[ ${INV_TYPE[i]} == espudp ]]; then
+    route=$(ip -4 route get "$dst" from "$src" 2>/dev/null) || route=""
+    if [[ " $route " != *" dev $dev "* ]]; then err_msg "Wrong route (see 7 > 7)"; return 1; fi
+    bind="$src"
   fi
-  ping_inventory_item "$selected"
+  LC_ALL=C ping -4 -n -I "$bind" -c 4 -W 2 "$dst" |
+    sed -u -E '1s/^(PING [^ ]+ \([^)]+\)) from [^:]+: /\1: /' || return 1
 }
+test_tunnels_menu() {
+  local selected row ok=0 failed=0 skipped=0
+  local -a SELECTED_ROWS=()
+  show_header "Ping"
+  build_tunnel_inventory && print_tunnel_inventory ping || return 1
+  printf '%b4 packets    [0] All    [00] Back%b\n' "$C_CYAN" "$C_RESET"
+  ui_read "Rows (example 1,3): " selected || return 99
+  [[ $selected != 00 ]] || return 99
+  parse_tunnel_rows "$selected" "${#INV_ID[@]}" || return 1
+  echo
+  for row in "${SELECTED_ROWS[@]}"; do
+    if ping_inventory_item "$row"; then ok=$((ok+1))
+    else
+      case $? in 2) skipped=$((skipped+1)) ;; *) failed=$((failed+1)) ;; esac
+    fi
+  done
+  if (( ${#SELECTED_ROWS[@]} > 1 )); then
+    printf '\nOK %d   Failed %d   Skipped %d\n' "$ok" "$failed" "$skipped"
+  fi
+  return 0
+}
+
 reset_all_tunnels() {
-  show_header "Reset All Tunnels"
-  echo "This will restart/recreate all saved normal GRE, GRE Plus, and WireGuard tunnels from their saved configs."
+  show_header "Reset all tunnels"
+  build_tunnel_inventory && print_tunnel_inventory || return 1
+  echo "This will restart/recreate all saved normal GRE, GRE Plus, VXLAN Plus, OpenVPN TCP, WireGuard and any legacy tunnels from their saved configs."
   echo "It will also re-enable their systemd services for boot."
   echo
   if ! confirm_yes "Continue with reset all tunnels?"; then
@@ -3764,7 +4012,7 @@ reset_all_tunnels() {
     ip link delete "$(gre_iface "$id")" 2>/dev/null || true
   done <<< "$ids"
   echo
-  echo "Starting GRE tunnels..."
+  echo "Starting transports before dependent links..."
   ids="$(gre_collect_ids || true)"
   while IFS= read -r id; do
     [ -n "$id" ] || continue
@@ -3777,7 +4025,7 @@ reset_all_tunnels() {
     fi
   done <<< "$ids"
   echo
-  echo "Starting GRE Plus tunnels..."
+
   ids="$(greplus_collect_ids || true)"
   while IFS= read -r id; do
     [ -n "$id" ] || continue
@@ -3790,7 +4038,7 @@ reset_all_tunnels() {
     fi
   done <<< "$ids"
   echo
-  echo "Starting WireGuard tunnels..."
+
   ids="$(wg_collect_ids || true)"
   while IFS= read -r id; do
     [ -n "$id" ] || continue
@@ -3805,8 +4053,18 @@ reset_all_tunnels() {
     fi
   done <<< "$ids"
   echo
+  for id in $(ot_ids); do
+    systemctl restart "gretun-tcp@$id.service" || failed=$((failed+1))
+  done
+  for id in $(vx_ids); do
+    systemctl restart "gretun-vxplus@$id.service" || failed=$((failed+1))
+  done
+  for id in $(esp_ids); do
+    systemctl restart "gretun-esp@$id.service" || failed=$((failed+1))
+  done
+  build_tunnel_inventory && print_tunnel_inventory || return 1
   if [ "$failed" -gt 0 ]; then err_msg "Reset completed with $failed tunnel failure(s)."; return 1; fi
-  echo "[OK] Reset all finished."
+  ok_msg "Reset complete."
   diagnostic_event "MANUAL" "manager" "manual reset-all finished"
 }
 # -----------------------------
@@ -3814,7 +4072,7 @@ reset_all_tunnels() {
 # -----------------------------
 diagnostics_collect_current() {
   local i kind id ifc svc target
-  build_tunnel_inventory 0
+  build_tunnel_inventory 0 || return 1
   if [ "${#INV_TYPE[@]}" -eq 0 ]; then
     warn_msg "No managed tunnel was found."
     return 1
@@ -3826,6 +4084,9 @@ diagnostics_collect_current() {
       gre) svc="$(gre_service_name "$id")" ;;
       greplus) svc="$(greplus_service_name "$id")" ;;
       wireguard) svc="$(wg_service_name "$id")" ;;
+      ovtcp) svc="gretun-tcp@$id.service" ;;
+      vxplus) svc="gretun-vxplus@$id.service" ;;
+      espudp) svc="gretun-esp@$id.service" ;;
       *) svc="" ;;
     esac
     diagnostic_capture "$kind" "$id" "$ifc" "$svc" "$target" "manual diagnostic snapshot"
@@ -3909,21 +4170,17 @@ diagnostics_clear_logs() {
 diagnostics_menu() {
   diagnostic_prepare_logs || { err_msg "Cannot initialize diagnostic log storage."; return 1; }
   while true; do
-    show_header "Tunnel Disconnect / Restart Logs"
-    echo -e "${C_BOLD}${C_WHITE}Diagnostics Menu${C_RESET}"
-    echo -e "  ${C_YELLOW}1)${C_RESET} view recent errors and restarts"
-    echo -e "  ${C_BLUE}2)${C_RESET} view raw tunnel service messages"
-    echo -e "  ${C_CYAN}3)${C_RESET} view detailed failure evidence"
-    echo -e "  ${C_GREEN}4)${C_RESET} capture current tunnel state now"
-    echo -e "  ${C_MAGENTA}5)${C_RESET} export complete report to /root"
-    echo -e "  ${C_RED}6)${C_RESET} clear saved logs"
-    echo -e "  ${C_DIM}00) Back to main menu${C_RESET}"
+    show_header "Diagnostics and logs"
+    ui_option 1 "Recent errors and restarts"
+    ui_option 2 "Service output"
+    ui_option 3 "Failure details"
+    ui_option 4 "Capture current state"
+    ui_option 5 "Export report to /root"
+    ui_option 6 "Clear logs" "$C_RED"
+    ui_option 7 "OpenVPN TCP status and logs"
+    ui_option 00 "Back" "$C_DIM"
     echo
-    echo "Automatic event log : $DIAG_EVENT_LOG"
-    echo "Raw service output  : $DIAG_SERVICE_LOG"
-    echo "Detailed snapshots  : $DIAG_DETAIL_LOG"
-    echo
-    read -rp "Choose diagnostics option [1-6/00]: " DIAG_CHOICE
+    ui_read "Choose diagnostics option [1-7/00]: " DIAG_CHOICE || return 99
     case "$DIAG_CHOICE" in
       1) diagnostics_show_events; pause ;;
       2) diagnostics_show_services; pause ;;
@@ -3931,6 +4188,7 @@ diagnostics_menu() {
       4) diagnostics_collect_current; pause ;;
       5) diagnostics_export_report; pause ;;
       6) diagnostics_clear_logs; pause ;;
+      7) ui_action ot_diag ;;
       00) return_main_msg; return 0 ;;
       *) err_msg "Invalid option"; sleep 1 ;;
     esac
@@ -4139,6 +4397,7 @@ haproxy_write_entries_file() (
   local op=start
   ((running)) && op=reload
   if systemctl "$op" haproxy && systemctl is-active --quiet haproxy && udp_reconcile apply; then
+    fw_auto || { err_msg "HAProxy changed; review UFW sync in menu 10."; return 1; }
     if ! haproxy_install_udp_service; then warn_msg "Changes live, persistence failed"; return 1; fi
     return 0
   fi
@@ -4177,7 +4436,7 @@ haproxy_prompt_protocol() {
   echo -e "  ${C_YELLOW}1)${C_RESET} TCP  ${C_DIM}(HAProxy TCP + automatic UDP forward; recommended for Shadowsocks/raw TCP)${C_RESET}"
   echo -e "  ${C_CYAN}2)${C_RESET} HTTP ${C_DIM}(HAProxy HTTP/WebSocket only; managed UDP rules are removed)${C_RESET}"
   echo
-  read -rp "Choose protocol [1=tcp, 2=http] (00=menu): " input
+  ui_read "Choose protocol [1=tcp, 2=http] (00=menu): " input
   if is_main_menu_token "$input"; then return_main_msg; return 99; fi
   case "$(printf '%s' "$input" | tr '[:upper:]' '[:lower:]')" in
     1|tcp|t) HAP_SELECTED_PROTO="tcp" ;;
@@ -4185,34 +4444,12 @@ haproxy_prompt_protocol() {
     *) err_msg "Invalid protocol selection."; return 1 ;;
   esac
 }
-haproxy_target_inventory() {
-  local count="${#INV_TYPE[@]}"
-  [ "$count" -gt 0 ] || return 1
-  echo -e "${C_BOLD}${C_WHITE}Available tunnel targets:${C_RESET}"
-  printf "${C_DIM}%4s  %-11s %-10s %-15s %-15s %-15s %-15s %-8s${C_RESET}\n" \
-    "No" "Type" "Interface" "Local-Tun" "Remote-Tun" "Local-Pub" "Remote-Pub" "State"
-  printf "${C_DIM}%s${C_RESET}\n" "------------------------------------------------------------------------------------------------------------------"
-  local i idx type ifc local_tun remote_tun local_pub remote_pub state color
-  for i in "${!INV_TYPE[@]}"; do
-    idx=$((i + 1))
-    type="${INV_TYPE[$i]}"
-    ifc="${INV_IFACE[$i]:-N/A}"
-    local_tun="${INV_LOCAL[$i]:-N/A}"; local_tun="${local_tun%%/*}"
-    remote_tun="${INV_TARGET[$i]:-N/A}"; remote_tun="${remote_tun%%/*}"
-    local_pub="${INV_LOCAL_PUBLIC[$i]:-N/A}"
-    remote_pub="${INV_REMOTE_PUBLIC[$i]:-N/A}"
-    state="${INV_STATE[$i]:-unknown}"
-    if [ "$state" = "active" ]; then color="$C_GREEN"; else color="$C_YELLOW"; fi
-    printf "%4s  %-11s %-10s %-15s %-15s %-15s %-15s ${color}%-8s${C_RESET}\n" \
-      "$idx" "$type" "$ifc" "$local_tun" "$remote_tun" "$local_pub" "$remote_pub" "$state"
-  done
-  echo
-}
+haproxy_target_inventory() { print_tunnel_inventory full; }
 # Sets HAP_TARGET_IP. The operator may choose a numbered tunnel row or type any IPv4.
 haproxy_prompt_target_ip() {
   local prompt_label="${1:-Select target tunnel number or enter target IPv4}"
   local input idx count target
-  build_tunnel_inventory 0
+  build_tunnel_inventory 0 || return 1
   count="${#INV_TYPE[@]}"
   if [ "$count" -gt 0 ]; then
     haproxy_target_inventory || true
@@ -4220,7 +4457,7 @@ haproxy_prompt_target_ip() {
   else
     warn_msg "No managed tunnel was found. You can still enter a target IPv4 manually."
   fi
-  read -rp "$prompt_label (00=menu): " input
+  ui_read "$prompt_label (00=menu): " input
   if is_main_menu_token "$input"; then return_main_msg; return 99; fi
   if validate_ipv4 "$input"; then
     HAP_TARGET_IP="$input"
@@ -4362,6 +4599,7 @@ haproxy_sync_udp_rules() (
 )
 haproxy_repair_udp() {
   haproxy_sync_udp_rules || { err_msg "Rule sync failed"; return 1; }
+  fw_auto || return 1
   ok_msg "Managed rules verified. End-to-end traffic not tested."
 }
 haproxy_udp_self_heal_check() {
@@ -4426,7 +4664,7 @@ haproxy_list_forwards() {
     warn_msg "No forwarded ports found in $HAPROXY_CONFIG"
     return 0
   fi
-  printf "${C_DIM}%8s  %-15s %-12s %-8s %-6s${C_RESET}\n" "Port" "Target-IP" "Target-Port" "Protocol" "UDP"
+  printf "${C_BOLD}${C_CYAN}%8s  %-15s %-12s %-8s %-6s${C_RESET}\n" "Port" "Target-IP" "Target-Port" "Protocol" "UDP"
   printf "${C_DIM}%s${C_RESET}\n" "-------------------------------------------------------------"
   while read -r port ip tport proto; do
     [ -n "${port:-}" ] || continue
@@ -4445,7 +4683,7 @@ haproxy_add_port() {
   local raw_ports tmp port
   echo "00) Back to main menu"
   echo "Examples: 2044   |   2086 443 2052   |   2086,443,2052"
-  read -rp "Enter local port(s) to add/update (comma or space separated): " raw_ports
+  ui_read "Enter local port(s) to add/update (comma or space separated): " raw_ports
   if is_main_menu_token "$raw_ports"; then return_main_msg; return 99; fi
   haproxy_parse_port_list "$raw_ports" || return 1
   echo
@@ -4481,7 +4719,7 @@ haproxy_delete_port() {
   tmp="$(haproxy_entries_tmp)" || return 1
   [[ -s $tmp ]] || { rm -f "$tmp"; warn_msg "No ports found."; return 0; }
   haproxy_list_forwards
-  read -rp "Ports to delete (e.g. 30,1030 2044 | 00=back): " raw || { rm -f "$tmp"; return 99; }
+  ui_read "Ports to delete (e.g. 30,1030 2044 | 00=back): " raw || { rm -f "$tmp"; return 99; }
   if is_main_menu_token "$raw"; then rm -f "$tmp"; return 99; fi
   haproxy_parse_port_list "$raw" || { rm -f "$tmp"; return 1; }
   local -A known=()
@@ -4504,7 +4742,7 @@ haproxy_change_one_ip() {
   haproxy_list_forwards
   echo
   echo "00) Back to main menu"
-  read -rp "Enter local port to change IP (00=menu): " port
+  ui_read "Enter local port to change IP (00=menu): " port
   if is_main_menu_token "$port"; then rm -f "$tmp"; return_main_msg; return 99; fi
   validate_port "$port" || { err_msg "Invalid port."; rm -f "$tmp"; return 1; }
   if ! awk -v p="$port" '$1==p{found=1} END{exit found?0:1}' "$tmp"; then
@@ -4523,7 +4761,7 @@ haproxy_change_one_ip() {
 haproxy_show_protocol_rows() {
   local entries="$1"
   local n=0 proto color udp
-  printf "${C_DIM}%4s  %8s  %-15s %-12s %-8s %-6s${C_RESET}\n" "No" "Port" "Target-IP" "Target-Port" "Protocol" "UDP"
+  printf "${C_BOLD}${C_CYAN}%4s  %8s  %-15s %-12s %-8s %-6s${C_RESET}\n" "No" "Port" "Target-IP" "Target-Port" "Protocol" "UDP"
   printf "${C_DIM}%s${C_RESET}\n" "-------------------------------------------------------------------"
   while read -r port ip tport proto; do
     [ -n "${port:-}" ] || continue
@@ -4548,7 +4786,7 @@ haproxy_change_protocol() {
   echo -e "${C_GREEN}0)${C_RESET} toggle protocol for ALL ports"
   echo -e "${C_DIM}00) Back to main menu${C_RESET}"
   echo
-  read -rp "Choose row number to toggle protocol [number/0/00]: " selected
+  ui_read "Choose row number to toggle protocol [number/0/00]: " selected
   if is_main_menu_token "$selected"; then rm -f "$tmp"; return_main_msg; return 99; fi
   if [ "$selected" = "0" ]; then
     awk '{proto=$4; if(proto=="") proto="http"; if(proto=="tcp") proto="http"; else proto="tcp"; print $1, $2, $3, proto}' "$tmp" > "$tmp.new" || { rm -f "$tmp" "$tmp.new"; return 1; }
@@ -4615,18 +4853,17 @@ haproxy_run_action() {
 haproxy_menu() {
   while true; do
     show_header "HAProxy Port Forward Manager"
-    echo -e "${C_BOLD}${C_WHITE}HAProxy Menu${C_RESET}"
-    echo -e "  ${C_GREEN}1)${C_RESET} list forwarded ports"
-    echo -e "  ${C_GREEN}2)${C_RESET} add/update port(s) ${C_DIM}(comma/space supported)${C_RESET}"
-    echo -e "  ${C_YELLOW}3)${C_RESET} change ALL target IPs"
-    echo -e "  ${C_RED}4)${C_RESET} delete port(s)"
-    echo -e "  ${C_CYAN}5)${C_RESET} change target IP for one port"
-    echo -e "  ${C_MAGENTA}6)${C_RESET} change protocol http/tcp ${C_DIM}(UDP auto-sync)${C_RESET}"
-    echo -e "  ${C_CYAN}7)${C_RESET} validate and reload current HAProxy configuration"
-    echo -e "  ${C_GREEN}8)${C_RESET} repair UDP for all TCP ports ${C_DIM}(detect + rebuild + verify)${C_RESET}"
-    echo -e "  ${C_DIM}00) Back to main menu${C_RESET}"
+    ui_option 1 "List forwarded ports"
+    ui_option 2 "Add or update ports" "$C_GREEN"
+    ui_option 3 "Change all targets" "$C_YELLOW"
+    ui_option 4 "Remove ports" "$C_RED"
+    ui_option 5 "Change a single target"
+    ui_option 6 "Switch TCP / HTTP"
+    ui_option 7 "Validate and reload HAProxy"
+    ui_option 8 "Repair UDP forwarding"
+    ui_option 00 "Back" "$C_DIM"
     echo
-    read -rp "Choose HAProxy option [1-8/00]: " HAP_CHOICE || return 99
+    ui_read "Choose HAProxy option [1-8/00]: " HAP_CHOICE || return 99
     case "$HAP_CHOICE" in
       1) haproxy_run_action haproxy_list_forwards || return 0 ;;
       2) haproxy_run_action haproxy_add_port || return 0 ;;
@@ -4740,15 +4977,14 @@ cleanup_removed_v11_features() {
 }
 performance_menu() {
   while true; do
-    show_header "Performance / Capacity / Migration"
-    echo "1) show current capacity status"
-    echo "2) apply balanced high-capacity profile"
-    echo "3) enable BBR + fq for TCP (when kernel supports it)"
-    echo "4) remove legacy WSS / Vira / aggregate installation"
-    echo "00) back to main menu"
-    echo
+    show_header "Performance and maintenance"
+    ui_option 1 "Capacity status"
+    ui_option 2 "Apply balanced profile"
+    ui_option 3 "Enable BBR and fq"
+    ui_option 4 "Remove legacy WSS / Vira / aggregate" "$C_RED"
+      ui_option 00 "Back" "$C_DIM"
     local choice
-    read -rp "Choose [1-4/00]: " choice
+    ui_read "Choose [1-4/00]: " choice || return 99
     case "$choice" in
       1) performance_status; pause ;;
       2) if confirm_yes "Apply the balanced capacity profile?"; then apply_capacity_profile; fi; pause ;;
@@ -4759,38 +4995,398 @@ performance_menu() {
     esac
   done
 }
+# Persistent allow-only UFW sync. Never start, stop, reset or reload UFW.
+GRETUN_FW_DIR=/var/lib/gretun-manager/firewall
+fw_inventory() (
+  local dir="$1" kind folder f id iface src dst files
+  : > "$dir/links" || return 1
+  for kind in gre greplus wireguard; do
+    case "$kind" in
+      gre) folder=$GRE_CONFIG_DIR ;;
+      greplus) folder=$GREPLUS_CONFIG_DIR ;;
+      wireguard) folder=$WG_META_DIR ;;
+    esac
+    files=("$folder"/tunnel-*.conf)
+    if [[ $kind == gre && -f $GRE_LEGACY_CONF_FILE && ! -f $folder/tunnel-1.conf ]]; then files+=("$GRE_LEGACY_CONF_FILE"); fi
+    for f in "${files[@]}"; do
+      [[ -e $f ]] || continue
+      id=${f##*/tunnel-}; id=${id%.conf}
+      if [[ $f == "$GRE_LEGACY_CONF_FILE" ]]; then id=1; fi
+      validate_tunnel_id "$id" || { err_msg "Invalid tunnel file: $f"; return 1; }
+      case "$kind" in
+        gre)
+          gre_load_config "$id" || return 1
+          iface="gre$id"; src="${LOCAL_GRE_IP:-}"; dst="${REMOTE_GRE_IP:-}" ;;
+        greplus)
+          greplus_load_config "$id" || return 1
+          iface="greplus$id"; src="${LOCAL_GREPLUS_IP:-}"; dst="${REMOTE_GREPLUS_IP:-}" ;;
+        wireguard)
+          wg_load_meta "$id" || return 1
+          [[ -n ${REMOTE_WG_PUBLIC_KEY:-} ]] || continue
+          iface="wgtun$id"; src="${LOCAL_WG_IP:-}"; dst="${REMOTE_WG_IP:-}" ;;
+      esac
+      src=${src%%/*}; dst=${dst%%/*}
+      validate_ipv4 "$src" && validate_ipv4 "$dst" && [[ $src != "$dst" ]] || { err_msg "Invalid inner IP in $f"; return 1; }
+      if [[ $kind == wireguard ]]; then
+        validate_ipv4 "$WG_ENDPOINT_IP" && validate_port "$LOCAL_WG_PORT" && validate_port "$REMOTE_WG_PORT" || return 1
+        printf '%s %s %s %s %s %s %s\n' "$iface" "$src" "$dst" "$WG_ENDPOINT_IP" "$LOCAL_WG_PORT" "$REMOTE_WG_PORT" "${WG_TRANSPORT_IFACE:--}" >> "$dir/links" || return 1
+      else
+        validate_ipv4 "$LOCAL_PUBLIC_IP" && validate_ipv4 "$REMOTE_PUBLIC_IP" || return 1
+        printf '%s %s %s %s %s\n' "$iface" "$src" "$dst" "$LOCAL_PUBLIC_IP" "$REMOTE_PUBLIC_IP" >> "$dir/links" || return 1
+      fi
+    done
+  done
+  for id in $(ot_ids); do
+    ot_read "$id" || return 1
+    echo "ovtcp$id $ot_src $ot_dst $ot_local $ot_peer $ot_port $ot_role" >> "$dir/links" || return 1
+  done
+  for id in $(vx_ids); do
+    vx_read "$id" || return 1
+    echo "vxplus$id $vx_src $vx_dst $vx_local $vx_peer $vx_port" >> "$dir/links" || return 1
+  done
+  for id in $(esp_ids); do
+    esp_read "$id" || return 1
+    echo "espgt$id $ep_src $ep_dst $ep_local $ep_peer" >> "$dir/links" || return 1
+  done
+  haproxy_export_entries > "$dir/ports" || return 1
+)
+fw_ufw() (
+  local mode="$1" tmp
+  command -v ufw >/dev/null || { err_msg "UFW is not installed. No UFW changes."; return 1; }
+  umask 077
+  tmp="$(mktemp -d)" || return 1
+  trap 'rm -rf "$tmp"' EXIT
+  if [[ $mode != preview ]]; then
+    mkdir -p "$GRETUN_FW_DIR" || return 1
+    exec 6>"$GRETUN_FW_DIR/sync.lock" || return 1
+    flock -w 15 6 || return 1
+  fi
+  fw_inventory "$tmp" || { err_msg "Inventory error. No UFW changes."; return 1; }
+  LC_ALL=C python3 - "$mode" "$tmp" "$GRETUN_FW_DIR" <<'PYUFW'
+import sys,os,re,subprocess as sp,ipaddress,shlex,json,hashlib,shutil
+from pathlib import Path
+mode,work,base=sys.argv[1:]
+work=Path(work); base=Path(base)
+def stop(reason): sys.exit('Firewall: '+reason)
+def cmd(*args,optional=False):
+ try:
+  r=sp.run(args,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,timeout=30,stdin=sp.DEVNULL)
+ except (OSError,sp.TimeoutExpired) as e:
+  if optional:return ''
+  stop(str(e))
+ if r.returncode:
+  if args[0]=='ufw' and 'prepend' in args and 'rule already exists' in r.stdout.lower():return r.stdout
+  if optional:return ''
+  stop(r.stdout.strip() or 'command failed: '+args[0])
+ return r.stdout
+def ufw(*args):return cmd('ufw',*args)
+def port(v):
+ if not v.isdecimal() or not 1<=int(v)<=65535:stop('bad port '+v)
+ return str(int(v))
+def ip(v):return str(ipaddress.ip_address(v))
+def save(path,obj):
+ tmp=path.with_suffix('.tmp')
+ tmp.write_text(json.dumps(obj,sort_keys=True)); os.replace(tmp,path)
+def status():
+ m=re.search(r'^Status: (active|inactive)\b',ufw('status'),re.M)
+ if not m:stop('Cannot establish UFW status')
+ return m[1]
+initial=status()
+state=base/'managed.json'
+owned=json.loads(state.read_text()) if state.exists() else {}
+session=os.getenv('SSH_CONNECTION','').split()
+ports=set()
+source=os.getenv('GRETUN_SSH_FROM','').strip()
+if len(session)==4:
+ ports.add(port(session[3]))
+ source=source or session[0]
+listeners=cmd('ss','-H','-ltnp',optional=True)
+for line in listeners.splitlines():
+ fields=line.split()
+ if len(fields)>4 and '"sshd"' in line:
+  ports.add(port(fields[3].rsplit(':',1)[-1]))
+if not ports or '"sshd"' not in listeners:
+ for p in re.findall(r'^port\s+(\d+)$',cmd('sshd','-T',optional=True),re.M):ports.add(port(p))
+if not ports:stop('Cannot detect SSH port. Run from an SSH session; no rules changed.')
+if not source and (base/'ssh-source').exists():source=(base/'ssh-source').read_text().strip()
+if not source:stop('No SSH client IP. Use SSH or set GRETUN_SSH_FROM to a trusted admin IP/CIDR.')
+if source!='any':
+ source=str(ipaddress.ip_network(source,strict=False)) if '/' in source else ip(source)
+if len(session)==4 and source!='any' and ipaddress.ip_address(session[0]) not in ipaddress.ip_network(source,strict=False):
+ stop('Admin range excludes the current SSH client.')
+ssh={}; rules={}
+def add(text,kind='link'):
+ key='gretun-'+kind+'-'+hashlib.sha256(text.encode()).hexdigest()[:16]
+ (ssh if kind=='ssh' else rules)[key]=text
+for p in sorted(ports,key=int):add(f'allow in proto tcp from {source} to any port {p}','ssh')
+peers={}
+for line in (work/'links').read_text().splitlines():
+ iface,src,dst,*extra=line.split()
+ if not re.fullmatch('(greplus|gre|wgtun|espgt|ovtcp|vxplus)[0-9]+',iface):stop('invalid interface')
+ src=ip(src);dst=ip(dst);peers[dst]=(iface,src)
+ # Both addresses and the tunnel interface are mandatory. Put before private-network denies.
+ add(f'allow out on {iface} from {src} to {dst}')
+ add(f'allow in on {iface} from {dst} to {src}')
+ if iface.startswith('vxplus'):
+  a,b,p=ip(extra[0]),ip(extra[1]),port(extra[2])
+  add(f'allow in proto udp from {b} to {a} port {p}')
+  add(f'allow out proto udp from {a} to {b} port {p}')
+ elif iface.startswith('ovtcp'):
+  a,b,p=ip(extra[0]),ip(extra[1]),port(extra[2])
+  if extra[3]=='2':add(f'allow in proto tcp from {b} to {a} port {p}')
+  else:add(f'allow out proto tcp from {a} to {b} port {p}')
+ elif iface.startswith('espgt'):
+  a,b=map(ip,extra)
+  for p in (500,4500):
+   add(f'allow in proto udp from {b} to {a} port {p}')
+   add(f'allow out proto udp from {a} to {b} port {p}')
+ elif iface.startswith('gre'):
+  a,b=map(ip,extra)
+  add(f'allow in proto gre from {b} to {a}')
+  add(f'allow out proto gre from {a} to {b}')
+ else:
+  peer,local,remote,parent=extra
+  peer=ip(peer);local=port(local);remote=port(remote)
+  if parent!='-' and not re.fullmatch(r'gre(?:plus)?[0-9]+',parent):stop('invalid WG parent')
+  bind='' if parent=='-' else ' on '+parent
+  add(f'allow in{bind} proto udp from {peer} to any port {local}')
+  add(f'allow out{bind} proto udp from any to {peer} port {remote}')
+for line in (work/'ports').read_text().splitlines():
+ p,target,t,proto=line.split()
+ p=port(p);t=port(t);target=ip(target)
+ if p in ports:stop('HAProxy conflicts with SSH on TCP '+p+'. No changes.')
+ add(f'allow in proto tcp from 0.0.0.0/0 to any port {p}','hap')
+ if target in peers:
+  iface,src=peers[target]
+  add(f'allow out on {iface} proto tcp from {src} to {target} port {t}','hap')
+ if proto=='tcp':
+  # UDP DNAT occurs before FORWARD. No UDP listener on the public host.
+  if target in peers:
+   iface,_=peers[target]
+   add(f'route allow out on {iface} proto udp from any to {target} port {t}','hap')
+  else:
+   add(f'route allow proto udp from any to {target} port {t}','hap')
+foreign=set()
+def snapshot():
+ out={}
+ foreign.clear()
+ for line in ufw('show','added').splitlines():
+  line=line.strip()
+  if not line.startswith('ufw '):continue
+  args=shlex.split(line)[1:]
+  if 'comment' not in args:
+   foreign.add(tuple(args));continue
+  idx=args.index('comment')
+  if len(args)!=idx+2:continue
+  tag=args[-1]
+  if re.fullmatch('gretun-(link|hap|ssh)-[0-9a-f]{16}',tag):out[tag]=args[:idx]
+  else:foreign.add(tuple(args[:idx]))
+ return out
+def syntax(text,tag):
+ a=text.split(); prefix=['route'] if a[0]=='route' else []
+ return prefix+['prepend']+a[len(prefix):]+['comment',tag]
+seen=snapshot()
+todo={k:v for k,v in {**ssh,**rules}.items() if k not in seen}
+stale={k:v for k,v in owned.items() if k not in rules and k in seen and seen[k]==v and re.fullmatch('gretun-(link|hap)-[0-9a-f]{16}',k)}
+print('UFW:',initial,'| SSH TCP:',','.join(sorted(ports)),'| admin source:',source,flush=True)
+print('Tunnel peers:',len(peers),'| desired rules:',len(ssh)+len(rules),'| missing tags:',len(todo),'| obsolete owned:',len(stale),flush=True)
+if mode=='preview':
+ for k,v in todo.items():print('+',v)
+ for k,v in stale.items():print('-',*v)
+ sys.exit()
+# Dry-run first; unsupported syntax must never trigger activation or a reset.
+for k,v in todo.items():ufw('--dry-run',*syntax(v,k))
+skipped=set()
+for group in [ssh,rules]:
+ changed=False
+ for k,v in group.items():
+  if k not in todo:continue
+  result=ufw(*syntax(v,k))
+  if 'Skipping' in result or 'already exists' in result.lower():
+   skipped.add(k); print('Existing equivalent rule retained; check its order:',v)
+  changed=True
+ if changed:seen=snapshot()
+ for k in group:
+  if k not in seen and k not in skipped:
+   # Duplicate rules can be skipped by UFW. Never claim or remove an untagged rule.
+   stop('Cannot verify '+group[k]+'. Existing policy preserved; inspect ufw show added.')
+ if group is ssh:
+  (base/'ssh-source').write_text(source+'\n')
+# Save canonical UFW forms. Only delete unchanged entries previously verified as ours.
+for k in rules:
+ if k in seen:owned[k]=seen[k]
+save(state,owned)
+for k,old in stale.items():
+ if snapshot().get(k)!=old:continue
+ if any(old[i]=='port' and old[i+1] in ports for i in range(len(old)-1)) and 'tcp' in old:
+  stop('Retaining rule that could cover the current SSH port. Review manually.')
+ if tuple(old) in foreign:stop("Duplicate external rule found; review before cleanup")
+ route=['route'] if old[0]=='route' else []
+ if old[len(route):len(route)+1]!=['allow']:stop('unexpected rule type')
+ ufw(*route,'delete',*old[len(route):])
+seen=snapshot()
+if (set(ssh)|set(rules))-set(seen)-skipped or set(stale)&set(seen):stop('verification failed. Check ufw show added.')
+save(state,{k:seen[k] for k in rules if k in seen})
+if status()!=initial:stop('UFW status changed externally. Check the host.')
+print('UFW state unchanged:',initial,'| existing equivalents:',len(skipped))
+PYUFW
+)
+fw_auto() {
+  [[ -f "$GRETUN_FW_DIR/automatic" ]] || return 0
+  fw_ufw apply || { err_msg "UFW sync failed. Check menu 10."; return 1; }
+}
+fw_menu() {
+  show_header "UFW / SSH protection"
+  ui_option 1 "Preview firewall rules"
+  ui_option 2 "Sync rules now and after edits"
+  ui_option 3 "Stop sync and keep existing rules"
+  ui_option 00 "Back" "$C_DIM"
+  echo "Never enables, disables, resets or reloads UFW."
+  warn_msg "Keep your current SSH session open and verify a second login."
+  if [[ -f "$GRETUN_FW_DIR/automatic" ]]; then ok_msg "Automatic sync: on"; else info_msg "Automatic sync: off"; fi
+  local choice input
+  ui_read "Choose: " choice || return 99
+  if [[ $choice == 1 || $choice == 2 ]]; then
+    echo "SSH source: Enter = current SSH client, or enter a trusted IP/CIDR."
+    echo "Only type any if SSH should be reachable from ALL addresses."
+    ui_read "SSH source [Enter=current, 00=back]: " input || return 99
+    [[ $input != 00 ]] || return 99
+    if [[ -n $input ]]; then local -x GRETUN_SSH_FROM="$input"; fi
+  fi
+  case "$choice" in
+    1) fw_ufw preview ;;
+    2) fw_ufw preview || return 1
+       echo "SSH access follows the displayed admin source. Existing SSH rules are kept."
+       confirm_yes "Apply these UFW rules and sync future edits?" || return 99
+       fw_ufw apply && touch "$GRETUN_FW_DIR/automatic" || return 1 ;;
+    3) rm -f "$GRETUN_FW_DIR/automatic" ;;
+    *) return 99 ;;
+  esac
+}
+
+# Only the fixed manager path on main is eligible for updates.
+github_fetch_manager() {
+  python3 - "$1" "$APP_VERSION" <<'PYUPDATE'
+import base64, hashlib, json, re, subprocess, sys, time
+from pathlib import Path
+def version(v):
+    return tuple(map(int,v.split(".")))
+def main():
+    url = "https://api.github.com/repos/0fariid0/GRE-TUN/contents/GRETUN.sh?ref=main&fresh=" + str(time.time_ns())
+    obj = json.loads(subprocess.check_output([
+        "curl","-q","-fsS","--proto","=https","--connect-timeout","6","--max-time","20",
+        "--retry","1","--max-filesize","5000000","-H","Cache-Control: no-cache, no-store, max-age=0",
+        "-H","Pragma: no-cache",url]))
+    sha = obj["sha"]
+    if obj["type"]!="file" or obj["path"]!="GRETUN.sh" or obj["encoding"]!="base64":
+        raise ValueError("unexpected GitHub response")
+    if not re.fullmatch("[0-9a-f]{40}",sha) or not 1 <= obj["size"] <= 1048576:
+        raise ValueError("unexpected file metadata")
+    data = base64.b64decode("".join(obj["content"].split()),validate=True)
+    identity = b"blob %d\0" % len(data) + data
+    if len(data)!=obj["size"] or hashlib.sha1(identity).hexdigest()!=sha:
+        raise ValueError("file verification failed")
+    m = re.search(rb'^APP_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$',data,re.M)
+    if not m or not data.startswith(b"#!/bin/bash\n") or not data.rstrip().endswith(b"# END GRE-TUN MANAGER"):
+        raise ValueError("incomplete or unsupported manager")
+    ver = version(m[1].decode())
+    print("GitHub main  |  GRETUN.sh  |  v"+m[1].decode())
+    if ver < version(sys.argv[2]):
+        raise ValueError("GitHub is older than this menu. Downgrade skipped.")
+    Path(sys.argv[1]).write_bytes(data)
+try:
+    main()
+except Exception as exc:
+    sys.exit("Update failed: "+str(exc))
+PYUPDATE
+}
+github_stage_manager() (
+  local work
+  command -v curl >/dev/null && command -v python3 >/dev/null && command -v flock >/dev/null ||
+    { err_msg "Update requires curl, python3 and flock."; return 1; }
+  work="$(mktemp -d)" || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  info_msg "Checking 0fariid0/GRE-TUN on GitHub..."
+  github_fetch_manager "$work/GRETUN.sh" || return 1
+  /bin/bash -n "$work/GRETUN.sh" || return 1
+  exec 9>/run/gretun-edit.lock || return 1
+  flock -n 9 || { err_msg "Another edit is running."; return 1; }
+  install_manager_binary "$work/GRETUN.sh" || return 1
+)
+github_update() {
+  github_stage_manager || { err_msg "Update cancelled. Keeping this menu."; return 1; }
+  exec /bin/bash "$INSTALL_BIN"
+}
+
 show_menu() {
-  show_header "GRE + GRE Plus + WireGuard Management v${APP_VERSION}"
-  echo -e "${C_BOLD}${C_WHITE}Main Menu${C_RESET}"
-  echo -e "  ${C_GREEN}1)${C_RESET} create/update tunnel"
-  echo -e "  ${C_RED}2)${C_RESET} remove tunnel"
-  echo -e "  ${C_YELLOW}3)${C_RESET} reset all tunnels"
-  echo -e "  ${C_CYAN}4)${C_RESET} ping test tunnels"
-  echo -e "  ${C_MAGENTA}5)${C_RESET} throughput speed test ${C_DIM}(multi-select / persistent server)${C_RESET}"
-  echo -e "  ${C_MAGENTA}6)${C_RESET} haproxy port manager"
-  echo -e "  ${C_YELLOW}7)${C_RESET} disconnect / error / restart logs"
-  echo -e "  ${C_CYAN}8)${C_RESET} performance / capacity / migration tools"
-  echo -e "  ${C_GREEN}9)${C_RESET} saved tunnels / interface state (read only)"
-  echo -e "  ${C_DIM}00) Main menu / back${C_RESET}"
-  echo -e "  ${C_DIM}0) Exit${C_RESET}"
+  show_header "Tunnels"
+  ui_option 1 "Create or update" "$C_GREEN"
+  ui_option 2 "Remove selected tunnels" "$C_RED"
+  ui_option 3 "Reset all tunnels" "$C_YELLOW"
+  ui_group "Tests"
+  ui_option 4 "Ping"
+  ui_option 5 "Throughput"
+  ui_group "Management"
+  ui_option 6 "HAProxy port forwarding"
+  ui_option 7 "Diagnostics and logs"
+  ui_option 8 "Performance and maintenance"
+  ui_option 9 "Tunnel details"
+  ui_option 10 "UFW and SSH"
   echo
-  read -rp "Choose an option [0-9]: " CHOICE || exit 0
+  ui_option 0 "Exit" "$C_DIM"
+  echo
+  printf '  %b[88]  Update from GitHub%b\n\n' "$C_DIM" "$C_RESET"
+  ui_read "Choose [0-10/88]: " CHOICE || exit 0
   case "$CHOICE" in
-    1) if menu_config_tunnel; then pause; else [[ $? == 99 ]] || pause; fi ;;
-    2) if run_maintenance_action remove_tun; then pause; fi ;;
-    3) if run_maintenance_action reset_all_tunnels; then pause; fi ;;
-    4) if test_tunnels_menu; then pause; fi ;;
-    5) if tunnel_speed_test_menu; then pause; fi ;;
+    1) ui_action menu_config_tunnel ;;
+    2) ui_action run_maintenance_action remove_tun ;;
+    3) ui_action run_maintenance_action reset_all_tunnels ;;
+    4) ui_action test_tunnels_menu ;;
+    5) ui_action tunnel_speed_test_menu ;;
     6) haproxy_menu || true ;;
     7) diagnostics_menu || true ;;
     8) performance_menu || true ;;
-    9) list_saved_tunnels || true; pause ;;
+    9) ui_action list_saved_tunnels ;;
+    10) ui_action fw_menu ;;
+    88) ui_action github_update ;;
     00) return_main_msg ;;
     0) echo "Bye"; exit 0 ;;
     *) err_msg "Invalid option"; sleep 1 ;;
   esac
 }
 ### Script entry
+if [[ ${1:-} == --vx-start || ${1:-} == --vx-watch || ${1:-} == --vx-drop ]]; then
+  ensure_root
+  validate_tunnel_id "${2:-}" || exit 1
+  case "$1" in
+    --vx-start) vx_start "$2" ;;
+    --vx-watch) vx_watch "$2" ;;
+    --vx-drop) vx_drop "$2" ;;
+  esac
+  exit $?
+fi
+if [[ ${1:-} == --tcp-fw ]]; then
+  ensure_root
+  ot_rules "${2:-}" || exit 1
+  exit 0
+fi
+if [[ ${1:-} == --esp-up || ${1:-} == --esp-down ]]; then
+  ensure_root
+  validate_tunnel_id "${2:-}" || exit 1
+  if [[ $1 == --esp-up ]]; then esp_up "$2"; else esp_down "$2"; fi
+  exit $?
+fi
+if [[ ${1:-} == --firewall-preview || ${1:-} == --firewall-sync ]]; then
+  ensure_root
+  if [[ $1 == --firewall-preview ]]; then fw_ufw preview
+  else fw_ufw apply && touch "$GRETUN_FW_DIR/automatic" || exit 1; fi
+  exit $?
+fi
+if [[ ${1:-} == --diagnose-greplus ]]; then
+  ensure_root
+  gp_diagnose "${2:-}"
+  exit $?
+fi
 if [[ ${1:-} == --install ]]; then
   ensure_root
   for cmd in ip tc ping iptables iptables-restore flock python3 systemctl; do
@@ -4798,6 +5394,7 @@ if [[ ${1:-} == --install ]]; then
   done
   /bin/bash "${BASH_SOURCE[0]}" --check || exit 1
   install_manager_binary || exit 1
+  info_msg "UFW rules: use menu 10, option 2 to sync existing links and automatic edits. UFW activation is never performed."
   ok_msg "Installed $INSTALL_BIN. Running supervisors keep their current code until their next restart."
   exit 0
 fi
@@ -4806,6 +5403,8 @@ if [[ ${1:-} == --check ]]; then
   for cmd in ip tc ping iptables iptables-restore flock python3 systemctl; do
     command -v "$cmd" >/dev/null || { err_msg "Missing $cmd"; rc=1; }
   done
+  for id in $(ot_ids); do (ot_read "$id") || { err_msg "Invalid ovtcp$id"; rc=1; }; done
+  for id in $(vx_ids); do (vx_read "$id") || { err_msg "Invalid vxplus$id"; rc=1; }; done
   for folder in "$GRE_CONFIG_DIR" "$GREPLUS_CONFIG_DIR" "$WG_META_DIR"; do
     for file in "$folder"/tunnel-*.conf; do
       [[ -e $file ]] || continue
