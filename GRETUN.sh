@@ -19,8 +19,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" && ( $0 == /dev/fd/* || $0 == /proc/*/fd/* ) && 
 fi
 #!/bin/bash
 set -euo pipefail
-# GRE-TUN 12.8.0 | English UI | local and streamed launch
-APP_VERSION="12.8.0"
+# GRE-TUN 12.9.0 | English UI | local and streamed launch
+APP_VERSION="12.9.0"
 GRE_CONFIG_DIR="/etc/gre-tunnels"
 GRE_LEGACY_CONF_FILE="/etc/gre-tunnel.conf"
 INSTALL_BIN="/usr/local/bin/gretun-manager.sh"
@@ -307,7 +307,7 @@ list_local_ipv4s() {
   ip -o -4 addr show scope global 2>/dev/null | awk '
     {
       split($4,a,"/"); dev=$2; sub(/@.*/, "", dev)
-      if (dev ~ /^(espgt|ovtcp|vxplus|gre|greplus|wgtun)[0-9]+$/) {
+      if (dev ~ /^(tinc|wstun|sshtun|vxplus|gre|greplus|wgtun)[0-9]+$/) {
         id=dev; sub(/^[a-z]+/,"",id)
         kind=dev; sub(/[0-9]+$/,"",kind)
         print 1,id,kind,NR,a[1],dev
@@ -447,17 +447,21 @@ ask_tunnel_type() {
   ui_option 1 "GRE" "$C_WHITE"
   ui_option 2 "WireGuard  /  direct or over GRE" "$C_GREEN"
   ui_option 3 "GRE Plus" "$C_BLUE"
-  ui_option 4 "OpenVPN TCP  /  TUN" "$C_MAGENTA"
+  ui_option 4 "tinc  /  TCP only" "$C_MAGENTA"
   ui_option 5 "VXLAN Plus" "$C_CYAN"
+  ui_option 6 "WebSocket TLS  /  TCP" "$C_BLUE"
+  ui_option 7 "SSH channel  /  TCP" "$C_GREEN"
   ui_option 00 "Back" "$C_DIM"
   echo
-  ui_read "Choose [1-5] (00=menu): " TUNNEL_TYPE_CHOICE
+  ui_read "Choose [1-7] (00=menu): " TUNNEL_TYPE_CHOICE
   if is_main_menu_token "$TUNNEL_TYPE_CHOICE"; then return_main_msg; return 99; fi
   case "$TUNNEL_TYPE_CHOICE" in
     1) SELECTED_TUNNEL_TYPE="gre" ;;
     2) SELECTED_TUNNEL_TYPE="wireguard" ;;
     3) SELECTED_TUNNEL_TYPE="greplus" ;;
-    4) SELECTED_TUNNEL_TYPE=ovtcp ;;
+    4) SELECTED_TUNNEL_TYPE=tinc ;;
+    6) SELECTED_TUNNEL_TYPE=wstun ;;
+    7) SELECTED_TUNNEL_TYPE=sshtun ;;
     5) SELECTED_TUNNEL_TYPE=vxplus ;;
     *) echo "Invalid tunnel type"; return 1 ;;
   esac
@@ -3025,255 +3029,382 @@ vx_config() (
 )
 
 
-# ESP-in-UDP / strongSwan and XFRM
-ESP_DIR=/etc/gretun-esp
-esp_ids() {
-  local f n
-  for f in "$ESP_DIR"/*.meta; do
+GT_DIR=/etc/gretun-links
+GT_HELPER=/usr/local/libexec/gretun-links
+gt_engine() {
+  cat <<'PYLINK'
+#!/usr/bin/python3
+import asyncio as a, base64, fcntl, ipaddress, os, re, socket, ssl, struct, subprocess as sp, sys
+from pathlib import Path
+from contextlib import suppress
+from shutil import which
+from cryptography.hazmat.primitives import serialization as ser
+from cryptography.hazmat.primitives.asymmetric import rsa,ed25519
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from datetime import datetime,timedelta,timezone
+kind,n,local,peer,role,port=Path("meta").read_text().split()
+n,role,port=int(n),int(role),int(port)
+dev=kind+str(n)
+prefix="10.%d.%d."%({"tinc":40,"wstun":50,"sshtun":70}[kind],n)
+src,dst=prefix+str(role),prefix+str(3-role)
+def cmd(*args): sp.run(args,check=True)
+def identity():
+    key=ed25519.Ed25519PrivateKey.generate() if kind=="sshtun" else rsa.generate_private_key(public_exponent=65537,key_size=3072)
+    if kind=="wstun":
+        name=x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME,dev+"-"+str(role))])
+        now=datetime.now(timezone.utc)
+        cert=(x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+              .serial_number(x509.random_serial_number()).not_valid_before(now-timedelta(days=1))
+              .not_valid_after(now+timedelta(days=1825)).add_extension(x509.BasicConstraints(ca=False,path_length=None),critical=True)
+              .sign(key,hashes.SHA256()))
+        public=cert.public_bytes(ser.Encoding.DER)
+        Path("cert.pem").write_bytes(cert.public_bytes(ser.Encoding.PEM))
+    else:
+        public=key.public_key().public_bytes(ser.Encoding.DER,ser.PublicFormat.SubjectPublicKeyInfo)
+    fmt=ser.PrivateFormat.OpenSSH if kind=="sshtun" else ser.PrivateFormat.TraditionalOpenSSL
+    Path("private").write_bytes(key.private_bytes(ser.Encoding.PEM,fmt,ser.NoEncryption()))
+    Path("code").write_text("%s-%d-%d."%(dev,role,port)+base64.b64encode(public).decode())
+def pair():
+    tag,data=sys.stdin.readline().strip().split(".",1)
+    if tag!="%s-%d-%d"%(dev,3-role,port): raise ValueError("ID, role or port mismatch")
+    raw=base64.b64decode(data,validate=True)
+    if kind=="wstun":
+        cert=x509.load_der_x509_certificate(raw)
+        if cert.subject.rfc4514_string()!="CN="+dev+"-"+str(3-role): raise ValueError("Certificate name")
+        Path("peer").write_bytes(cert.public_bytes(ser.Encoding.PEM))
+    else:
+        pub=ser.load_der_public_key(raw)
+        if kind=="sshtun" and isinstance(pub,ed25519.Ed25519PublicKey):
+            Path("peer").write_bytes(pub.public_bytes(ser.Encoding.OpenSSH,ser.PublicFormat.OpenSSH))
+        elif kind=="tinc" and isinstance(pub,rsa.RSAPublicKey) and pub.key_size>=3072:
+            Path("peer").write_bytes(pub.public_bytes(ser.Encoding.PEM,ser.PublicFormat.PKCS1))
+        else: raise ValueError("Invalid key")
+def tinc_setup():
+    Path("hosts").mkdir(exist_ok=True)
+    pub=ser.load_pem_private_key(Path("private").read_bytes(),None).public_key().public_bytes(ser.Encoding.PEM,ser.PublicFormat.PKCS1)
+    for r,addr,pubkey in [(role,local,pub),(3-role,peer,Path("peer").read_bytes())]:
+        Path("hosts/node%d"%r).write_text(f"Address = {addr}\nPort = {port}\nSubnet = {prefix}{r}/32\nTCPOnly = yes\nCipher = aes-128-cbc\nDigest = sha256\nCompression = 0\n"+pubkey.decode())
+    Path("tinc.conf").write_text(f"""Name = node{role}
+AddressFamily = ipv4
+BindToAddress = {local} {port}
+PrivateKeyFile = {Path.cwd()}/private
+Interface = {dev}
+Mode = router
+StrictSubnets = yes
+PingInterval = 15
+PingTimeout = 10
+MaxTimeout = 15
+"""+("ConnectTo = node2\n" if role==1 else ""))
+    Path("tinc-up").write_text(f'#!/bin/sh\nset -e\nip address add {src}/30 dev {dev}\nip link set {dev} mtu 1400 txqueuelen 1024 up\n')
+    Path("tinc-up").chmod(0o700)
+    for r,action in [('up','touch'),('down','rm -f')]:
+        p=Path(f"hosts/node{3-role}-{r}")
+        p.write_text(f"#!/bin/sh\n{action} /run/gtlink-{dev}.ready\n")
+        p.chmod(0o700)
+def tunnel():
+    fd=os.open("/dev/net/tun",os.O_RDWR|os.O_NONBLOCK)
+    fcntl.ioctl(fd,0x400454ca,struct.pack("16sH22x",dev.encode(),0x1001|0x8000))
+    cmd("ip","address","add",src+"/30","dev",dev)
+    cmd("ip","link","set",dev,"mtu","1500","txqueuelen","1024","up")
+    return fd
+busy=False
+async def bridge(send,recv):
+    global busy
+    if busy: return
+    busy=True
+    fd=None
+    tasks=[]
+    try:
+        fd=tunnel()
+        loop=a.get_running_loop()
+        async def wait(read):
+            pending=loop.create_future()
+            def ready():
+                if not pending.done(): pending.set_result(None)
+            (loop.add_reader if read else loop.add_writer)(fd,ready)
+            try: await pending
+            finally: (loop.remove_reader if read else loop.remove_writer)(fd)
+        async def out():
+            while True:
+                batch=bytearray()
+                for _ in range(32):
+                    try: data=os.read(fd,65535)
+                    except BlockingIOError: break
+                    if not data: return
+                    batch.extend(struct.pack("!H",len(data)))
+                    batch.extend(data)
+                if batch:
+                    await send(bytes(batch))
+                    await a.sleep(0)
+                else: await wait(True)
+        async def incoming():
+            buf=bytearray()
+            while True:
+                block=await recv()
+                if not block: return
+                if not isinstance(block,bytes): raise ValueError("Expected binary")
+                buf.extend(block)
+                off=0
+                while len(buf)-off>=2:
+                    size=struct.unpack_from("!H",buf,off)[0]
+                    if not 20<=size<=1500: raise ValueError("Invalid frame")
+                    if len(buf)-off<2+size: break
+                    pkt=buf[off+2:off+2+size]
+                    off+=2+size
+                    if pkt[0]>>4!=4 or pkt[12:16]!=socket.inet_aton(dst) or pkt[16:20]!=socket.inet_aton(src): continue
+                    while True:
+                        try: os.write(fd,pkt); break
+                        except BlockingIOError: await wait(False)
+                del buf[:off]
+        print(dev,src,"connected to",dst,flush=True)
+        tasks=[a.create_task(out()),a.create_task(incoming())]
+        done,_=await a.wait(tasks,return_when=a.FIRST_COMPLETED)
+        for t in done: t.result()
+    finally:
+        for t in tasks:t.cancel()
+        if tasks: await a.gather(*tasks,return_exceptions=True)
+        if fd is not None: os.close(fd)
+        busy=False
+async def ws():
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if role==2 else ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version=ssl.TLSVersion.TLSv1_3
+    ctx.check_hostname=False
+    ctx.verify_mode=ssl.CERT_REQUIRED
+    ctx.load_cert_chain("cert.pem","private")
+    ctx.load_verify_locations("peer")
+    expected=ssl.PEM_cert_to_DER_cert(Path("peer").read_text())
+    from aiohttp import web, ClientSession, TCPConnector, ClientTimeout
+    async def session(w):
+        await bridge(w.send_bytes,w.receive_bytes)
+    if role==2:
+        async def handler(request):
+            transport=request.transport
+            if (request.remote!=peer or transport.get_extra_info("ssl_object").getpeercert(True)!=expected or busy):
+                raise web.HTTPForbidden()
+            w=web.WebSocketResponse(compress=False,max_msg_size=65536,heartbeat=20)
+            await w.prepare(request)
+            await session(w)
+            return w
+        app=web.Application()
+        app.router.add_get("/",handler)
+        runner=web.AppRunner(app,access_log=None)
+        await runner.setup()
+        await web.TCPSite(runner,local,port,ssl_context=ctx).start()
+        await a.Future()
+    else:
+        connector=TCPConnector(ssl=ctx,local_addr=(local,0))
+        async with ClientSession(connector=connector,timeout=ClientTimeout(total=None,connect=12)) as client:
+            async with client.ws_connect(f"wss://{peer}:{port}/",compress=0,max_msg_size=65536,heartbeat=20) as w:
+                await session(w)
+async def ssh():
+    import asyncssh as sshlib
+    key=sshlib.read_private_key("private")
+    partner=sshlib.read_public_key("peer")
+    class Server(sshlib.SSHServer):
+        def public_key_auth_supported(self): return True
+        def validate_public_key(self,user,k): return user==dev and k==partner
+    async def pump(reader,writer):
+        async def send(data):
+            writer.write(data)
+            await writer.drain()
+        await bridge(send,lambda: reader.read(65536))
+    async def handle(process):
+        try:
+            if process.get_extra_info("peername")[0]==peer and process.command=="tunnel":
+                await pump(process.stdin,process.stdout)
+        finally: process.exit(0)
+    opts=dict(compression_algs=['none'],keepalive_interval=12,keepalive_count_max=3)
+    if role==2:
+        server=await sshlib.create_server(Server,local,port,server_host_keys=[key],process_factory=handle,allow_pty=False,encoding=None,window=8388608,login_timeout=15,**opts)
+        await server.wait_closed()
+    else:
+        async with sshlib.connect(peer,port,local_addr=(local,0),username=dev,known_hosts=([partner],[],[]),client_keys=[key],agent_path=None,config=None,**opts) as conn:
+            proc=await conn.create_process("tunnel",encoding=None,window=8388608)
+            await pump(proc.stdout,proc.stdin)
+def main():
+    os.umask(0o077)
+    op=sys.argv[1]
+    if op=="init": identity()
+    elif op=="pair":
+        pair()
+        if kind=="tinc": tinc_setup()
+    elif op=="run":
+        if kind=="tinc":
+            tinc_setup()
+            os.execvp("tincd",["tincd","-D","-c",str(Path.cwd()),"--pidfile=/run/gtlink-"+dev+".pid"])
+        a.run(ws() if kind=="wstun" else ssh())
+    else: raise SystemExit(2)
+if __name__=="__main__": main()
+PYLINK
+}
+gt_key() {
+  [[ $1 =~ ^(tinc|wstun|sshtun)([1-9][0-9]{0,2})$ ]] && validate_tunnel_id "${BASH_REMATCH[2]}"
+}
+gt_list() {
+  local f key
+  for f in "$GT_DIR"/*/meta; do
     [[ -f $f ]] || continue
-    n=${f##*/}; n=${n%.meta}
-    validate_tunnel_id "$n" || return 1
-    echo "$n"
-  done | sort -n
+    key=${f%/meta}; key=${key##*/}
+    gt_key "$key" || return 1
+    echo "$key"
+  done
+  return 0
 }
-esp_status() {
-  local data
-  if (( $# == 2 )); then data=$2
-  else data="$(timeout 5 swanctl --list-sas 2>/dev/null)" || { echo sa-error; return 0; }; fi
-  awk -v name="gt-esp$1:" '
-    /^[^[:space:]]/ { matchname=($1==name); if(matchname && /ESTABLISHED/) ike=1 }
-    matchname && $1==name && /, INSTALLED,/ { count++ }
-    END { print (count>0) ? "active" : (ike ? "ike-only" : "pending") }
-  ' <<< "$data"
+gt_map() {
+  case "$1" in
+    tinc) gt_net=40; gt_base=44000; gt_pkg=tinc ;;
+    wstun) gt_net=50; gt_base=45000; gt_pkg=python3-aiohttp ;;
+    sshtun) gt_net=70; gt_base=47000; gt_pkg=python3-asyncssh ;;
+    *) return 1 ;;
+  esac
 }
-esp_read() {
-  validate_tunnel_id "$1" || return 1
-  read -r ep_local ep_peer ep_role < "$ESP_DIR/$1.meta" || return 1
-  validate_ipv4 "$ep_local" && validate_ipv4 "$ep_peer" && [[ $ep_role == [12] ]] || return 1
-  ep_src="10.40.$1.$ep_role"
-  ep_dst="10.40.$1.$((3-ep_role))"
+gt_read() {
+  gt_key "$1" || return 1
+  read -r gt_type gt_id gt_local gt_peer gt_role gt_port < "$GT_DIR/$1/meta" || return 1
+  [[ $gt_type$gt_id == "$1" && $gt_role == [12] ]] && gt_map "$gt_type" && validate_tunnel_id "$gt_id" &&
+    validate_ipv4 "$gt_local" && validate_ipv4 "$gt_peer" && validate_port "$gt_port" || return 1
+  gt_src=10.$gt_net.$gt_id.$gt_role
+  gt_dst=10.$gt_net.$gt_id.$((3-gt_role))
 }
-esp_up() (
-  set -e
-  local n=$1 dev=espgt$1
-  esp_read "$n" || exit 1
-  modprobe xfrm_interface 2>/dev/null || true
-  if ip link show dev "$dev" >/dev/null 2>&1; then
-    [[ $(cat "/sys/class/net/$dev/ifalias") == "gretun-$dev" ]] || exit 1
+gt_rules() {
+  gt_read "$1" || return 1
+  if [[ $gt_role == 2 ]]; then
+    fw_rule "$1" INPUT -p tcp -s "$gt_peer" -d "$gt_local" --dport "$gt_port" || return 1
   else
-    ip link add "$dev" type xfrm if_id "$((54000+n))"
-    ip link set "$dev" alias "gretun-$dev"
+    fw_rule "$1" OUTPUT -p tcp -s "$gt_local" -d "$gt_peer" --dport "$gt_port" || return 1
   fi
-  ip link set "$dev" mtu 1380 up
-  ip addr replace "$ep_src/30" dev "$dev"
-  fw_rule "$dev" INPUT -s "$ep_peer" -d "$ep_local" -p udp -m multiport --dports 500,4500
-  fw_rule "$dev" OUTPUT -s "$ep_local" -d "$ep_peer" -p udp -m multiport --dports 500,4500
-  inner_rules "$dev" "$ep_dst"
-)
-esp_down() {
-  local dev=espgt$1
-  if [[ -e /sys/class/net/$dev/ifalias && $(cat "/sys/class/net/$dev/ifalias") == "gretun-$dev" ]]; then
-    ip link del "$dev" || return 1
-  fi
-  fw_remove "$dev"
+  inner_rules "$1" "$gt_dst"
 }
-esp_remove() {
-  local n=$1
-  esp_read "$n" || return 1
-  systemctl disable --now "gretun-esp@$n.service" || return 1
-  esp_down "$n" || return 1
-  rm -f "/etc/swanctl/conf.d/gt-esp$n.conf" "$ESP_DIR/$n.meta" || return 1
-  swanctl --load-conns || return 1
-  swanctl --terminate --ike "gt-esp$n" --timeout 5 >/dev/null 2>&1 || true
-  swanctl --load-creds || return 1
-}
-# OpenVPN TCP point-to-point. Each end trusts only the other end's per-link CA.
-OT_DIR=/etc/gretun-tcp
-OT_BIN=/usr/local/lib/gretun/tcp-manager
-ot_ids() {
-  local f n
-  for f in "$OT_DIR"/*/meta; do
-    [[ -f $f ]] || continue
-    n=${f%/meta}; n=${n##*/}
-    validate_tunnel_id "$n" || return 1
-    echo "$n"
-  done | sort -n
-}
-ot_read() {
-  validate_tunnel_id "$1" || return 1
-  read -r ot_local ot_peer ot_role ot_port < "$OT_DIR/$1/meta" || return 1
-  validate_ipv4 "$ot_local" && validate_ipv4 "$ot_peer" && [[ $ot_role == [12] ]] && validate_port "$ot_port" || return 1
-  ot_src=10.70.$1.$ot_role; ot_dst=10.70.$1.$((3-ot_role))
-}
-ot_identity() (
-  set -e
-  cd "$1" || exit 1
-  local n=$2 role=$3 usage=clientAuth
-  if [[ $role == 2 ]]; then usage=serverAuth; fi
-  openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
-    -subj "/CN=gtca-$n-$role" -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
-    -addext "keyUsage=critical,keyCertSign,cRLSign" -keyout ca.key -out public.pem || exit 1
-  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -subj "/CN=gt-$n-$role" -keyout local.key -out local.csr || exit 1
-  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=%s\n' "$usage" > ext || exit 1
-  openssl x509 -req -in local.csr -CA public.pem -CAkey ca.key -CAcreateserial -days 1825 -extfile ext -out local.pem || exit 1
-  rm -f ca.key public.srl ext local.csr || exit 1
-  openssl verify -CAfile public.pem local.pem
-)
-ot_code() {
-  echo "Public pairing code for the OTHER terminal (copy one line):"
-  openssl x509 -in "$1/public.pem" -outform DER | base64 -w0
-  echo
-}
-ot_render() {
-  local n=$1 kind=server
-  if [[ $ot_role == 2 ]]; then
-    kind=client
-    printf 'proto tcp4-server\nlport %s\ntls-server\ndh none\n' "$ot_port"
-  else
-    printf 'proto tcp4-client\nlport 0\nremote %s %s\ntls-client\nconnect-retry 2 15\nconnect-timeout 8\n' "$ot_peer" "$ot_port"
-  fi
-  cat <<CONF
-local $ot_local
-dev ovtcp$n
-dev-type tun
-topology p2p
-ifconfig $ot_src $ot_dst
-ca peer.pem
-cert local.pem
-key local.key
-remote-cert-tls $kind
-verify-x509-name gt-$n-$((3-ot_role)) name
-tls-version-min 1.2
-data-ciphers AES-128-GCM
-data-ciphers-fallback AES-128-GCM
-cipher AES-128-GCM
-allow-compression no
-socket-flags TCP_NODELAY
-tun-mtu 1500
-txqueuelen 1024
-persist-key
-up-delay
-ping 10
-ping-restart 60
-verb 3
-CONF
-}
-ot_rules() {
-  local dev=ovtcp$1
-  ot_read "$1" || return 1
-  if [[ $ot_role == 2 ]]; then
-    fw_rule "$dev" INPUT -p tcp -s "$ot_peer" -d "$ot_local" --dport "$ot_port" || return 1
-  else
-    fw_rule "$dev" OUTPUT -p tcp -s "$ot_local" -d "$ot_peer" --dport "$ot_port" || return 1
-  fi
-  inner_rules "$dev" "$ot_dst"
-}
-ot_unit() {
-  local INSTALL_BIN=$OT_BIN tmp unit=/etc/systemd/system/gretun-tcp@.service
+gt_service() {
+  local INSTALL_BIN=$GT_HELPER unit=/etc/systemd/system/gretun-link@.service tmp
   install_manager_binary || return 1
-  tmp=$(mktemp "$unit.XXXXXX") || return 1
+  tmp=$(mktemp "$unit.XXXXXXXX") || return 1
   cat > "$tmp" <<UNIT || return 1
 [Unit]
-Description=GRE-TUN OpenVPN TCP %i
+Description=GRE-TUN point-to-point %i
 Wants=network-online.target
 After=network-online.target ufw.service
 StartLimitIntervalSec=0
 [Service]
 Type=simple
-WorkingDirectory=$OT_DIR/%i
-ExecStartPre=/bin/bash $OT_BIN --tcp-fw %i
-ExecStart=$(command -v openvpn) --config tunnel.conf
+WorkingDirectory=$GT_DIR/%i
+ExecStartPre=/bin/bash $GT_HELPER --link-fw %i
+ExecStart=/usr/bin/python3 -I -u engine.py run
+ExecStopPost=/bin/rm -f /run/gtlink-%i.ready
 Restart=always
-RestartSec=4
+RestartSec=3
 TimeoutStopSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
 UMask=0077
 [Install]
 WantedBy=multi-user.target
 UNIT
   chmod 644 "$tmp" && mv -f "$tmp" "$unit" && systemctl daemon-reload
 }
-ot_remove() (
-  local n=$1
-  ot_read "$n" || exit 1
-  systemctl disable --now "gretun-tcp@$n.service" || exit 1
-  fw_remove "ovtcp$n" || exit 1
-  rm -f "$OT_DIR/$n"/{meta,tunnel.conf,local.key,local.pem,public.pem,peer.pem} || exit 1
-  rmdir "$OT_DIR/$n"
+gt_remove() (
+  local key=$1 svc=gretun-link@$1.service
+  gt_read "$key" || exit 1
+  systemctl disable --now "$svc" || exit 1
+  fw_remove "$key" || exit 1
+  [[ ! -L $GT_DIR/$key && -f $GT_DIR/$key/engine.py ]] || exit 1
+  rm -rf -- "$GT_DIR/$key"
 )
-ot_config() (
+gt_deps() {
+  local pkg
+  local -a missing=()
+  for pkg in python3-cryptography iproute2 iptables "$gt_pkg"; do
+    [[ $(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null) == "install ok installed" ]] || missing+=("$pkg")
+  done
+  if (( ${#missing[@]} )); then
+    info_msg "Installing ${missing[*]}"
+    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false update &&
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}" || return 1
+  fi
+  case $gt_pkg in
+    tinc) command -v tincd >/dev/null ;;
+    python3-aiohttp) /usr/bin/python3 -I -c 'from aiohttp import web' ;;
+    python3-asyncssh) /usr/bin/python3 -I -c 'import asyncssh' ;;
+  esac
+}
+gt_config() (
+  local type=$1 n=$2 key=$1$2 dir=$GT_DIR/$1$2 svc=gretun-link@$1$2.service tmp='' code p
+  gt_key "$key" && gt_map "$type" || exit 1
+  [[ -c /dev/net/tun ]] || { err_msg "Enable /dev/net/tun"; exit 1; }
+  gt_deps || exit 1
   umask 077
-  local n=$1 dir=$OT_DIR/$1 stage='' svc=gretun-tcp@$1.service code choice ver
-  local ot_local ot_peer ot_src ot_dst ot_port ot_role
-  ensure_feature_dependencies "OpenVPN TCP" openvpn:openvpn openssl:openssl || exit 1
-  ver=$(openvpn --version | sed -n '1p') || exit 1
-  [[ $ver =~ ^OpenVPN\ 2\.([5-9]|[1-9][0-9]+)\. ]] || { err_msg "Requires OpenVPN >= 2.5"; exit 1; }
-  [[ -c /dev/net/tun ]] || { err_msg "Enable /dev/net/tun on this host"; exit 1; }
+  install -d -m 700 "$GT_DIR" || exit 1
   if [[ -f $dir/meta ]]; then
-    ot_read "$n" || exit 1
-    ot_code "$dir"
-    confirm_yes "Refresh this TCP service with saved keys and endpoints?" || exit 99
-    ot_unit || exit 1
-    ot_render "$n" > "$dir/tunnel.new" && mv "$dir/tunnel.new" "$dir/tunnel.conf" || exit 1
+    gt_read "$key" || exit 1
+    echo "$key | $gt_src -> $gt_dst | TCP $gt_port"
+    echo "Local public code:"; cat "$dir/code"; echo
+    confirm_yes "Keep keys and IPs and restart only $key?" || exit 99
+    gt_service || exit 1
+    gt_engine > "$dir/engine.new" && mv -f "$dir/engine.new" "$dir/engine.py" || exit 1
   else
-    info_msg "Open both terminals. Use the same ID and TCP port. Exchange public codes."
+    info_msg "Open both terminals. Use matching type, ID and port. Copy only public codes."
     prompt_role || exit $?
     prompt_local_tunnel_ip || exit $?
     prompt_remote_public_ip || exit $?
-    ot_role=$ROLE; ot_local=$LOCAL_PUBLIC_IP; ot_peer=$REMOTE_PUBLIC_IP
-    [[ $ot_local != "$ot_peer" ]] || { err_msg "Endpoints must differ"; exit 1; }
-    ui_read "Server TCP port [$((43000+n)), 00=back]: " ot_port || exit 99
-    [[ $ot_port != 00 ]] || exit 99
-    ot_port=${ot_port:-$((43000+n))}
-    validate_port "$ot_port" || { err_msg "Invalid TCP port"; exit 1; }
-    if [[ $ot_role == 2 && -n $(ss -H -ltn "sport = :$ot_port") ]]; then err_msg "TCP port busy"; exit 1; fi
-    if [[ -e $dir || -e /sys/class/net/ovtcp$n ]] || ! python3 -I - "$n" <<'PYOT'
-import ipaddress as ip,json,subprocess as sp,sys
-net=ip.ip_network("10.70."+sys.argv[1]+".0/30")
-for row in json.loads(sp.check_output(["ip","-j","-4","route","show","table","all"])):
-    dst=row.get("dst","default")
-    if dst!="default" and net.overlaps(ip.ip_network(dst,strict=False)):sys.exit(1)
-PYOT
-    then err_msg "Slot or subnet busy. Choose another ID."; exit 1; fi
-    install -d -m 700 "$OT_DIR" || exit 1
-    stage=$(mktemp -d "$OT_DIR/.new.XXXXXXXX") || exit 1
-    trap 'if [[ -n $stage ]]; then rm -rf -- "$stage"; fi' EXIT
-    ot_identity "$stage" "$n" "$ot_role" || exit 1
-    [[ -s $stage/local.pem && ! -e $stage/ca.key ]] || exit 1
-    ot_code "$stage"
+    ui_read "TCP port on both sides [$((gt_base+n)), 00=back]: " p || exit 99
+    [[ $p != 00 ]] || exit 99
+    p=${p:-$((gt_base+n))}
+    validate_port "$p" && ((p>=1024)) || { err_msg "Use port 1024-65535"; exit 1; }
+    if [[ -e $dir || -e /sys/class/net/$key || $LOCAL_PUBLIC_IP == "$REMOTE_PUBLIC_IP" ]]; then
+      err_msg "Invalid peer or slot already used"; exit 1
+    fi
+    if [[ $ROLE == 2 || $type == tinc ]]; then
+      [[ -z $(ss -H -ltn "sport = :$p") ]] || { err_msg "TCP port busy"; exit 1; }
+    fi
+    if [[ $type == tinc && -n $(ss -H -uan "sport = :$p") ]]; then err_msg "tinc requires a free local UDP socket too"; exit 1; fi
+    /usr/bin/python3 -I - "$gt_net" "$n" "$LOCAL_PUBLIC_IP" <<'PYNET' || exit 1
+import json,ipaddress,subprocess as sp,sys
+def ip(*args):return json.loads(sp.check_output(["ip","-4","-j",*args]))
+net=ipaddress.ip_network("10.%s.%s.0/30"%tuple(sys.argv[1:3]))
+if not any(x.get("local")==sys.argv[3] for d in ip("addr","show") for x in d["addr_info"]):sys.exit("Local IP not assigned")
+for r in ip("route","show","table","all"):
+    dst=r.get("dst","default")
+    if dst!="default" and net.overlaps(ipaddress.ip_network(dst,strict=False)):sys.exit("Subnet conflict: "+dst)
+PYNET
+    tmp=$(mktemp -d "$GT_DIR/.new.XXXXXXXX") || exit 1
+    trap 'if [[ -n $tmp ]]; then rm -rf -- "$tmp"; fi' EXIT
+    printf '%s %s %s %s %s %s\n' "$type" "$n" "$LOCAL_PUBLIC_IP" "$REMOTE_PUBLIC_IP" "$ROLE" "$p" > "$tmp/meta" || exit 1
+    gt_engine > "$tmp/engine.py" || exit 1
+    (cd "$tmp" && /usr/bin/python3 -I engine.py init) || exit 1
+    echo "Local public code (copy this line to the other terminal):"
+    cat "$tmp/code"; echo
     while true; do
-      ui_read "Paste OTHER terminal public code (00=back): " code || exit 99
+      ui_read "Paste peer public code (00=back): " code || exit 99
       [[ $code != 00 ]] || exit 99
-      if ! printf '%s' "$code" | base64 -d | openssl x509 -inform DER -out "$stage/peer.pem" ||
-         [[ $(openssl x509 -in "$stage/peer.pem" -noout -subject -nameopt RFC2253) != "subject=CN=gtca-$n-$((3-ot_role))" ]] ||
-         ! openssl verify -check_ss_sig -CAfile "$stage/peer.pem" "$stage/peer.pem"; then
-        err_msg "Invalid code, role or ID. Paste again."; continue
-      fi
-      break
+      if (cd "$tmp" && /usr/bin/python3 -I engine.py pair <<< "$code" 2>pair.log); then break; fi
+      tail -1 "$tmp/pair.log"
+      err_msg "Check code, type, role, ID and port"
     done
-    ot_src=10.70.$n.$ot_role; ot_dst=10.70.$n.$((3-ot_role))
-    printf '%s %s %s %s\n' "$ot_local" "$ot_peer" "$ot_role" "$ot_port" > "$stage/meta" || exit 1
-    ot_render "$n" > "$stage/tunnel.conf" || exit 1
-    ot_unit && mv -T "$stage" "$dir" || exit 1
-    stage=''
+    rm -f "$tmp/pair.log"
+    gt_service && mv -T "$tmp" "$dir" || exit 1
+    tmp=''
   fi
-  systemctl enable "$svc" && systemctl restart "$svc" || { err_msg "Saved. Retry option 4 or remove via menu 2."; exit 1; }
+  gt_read "$key" || exit 1
+  systemctl enable "$svc" && systemctl restart "$svc" || { err_msg "Check journalctl -u $svc"; exit 1; }
   sleep 1
   if ! systemctl is-active --quiet "$svc"; then journalctl -u "$svc" -n 10 --no-pager; exit 1; fi
-  ok_msg "TCP $ot_port | ovtcp$n | $ot_src -> $ot_dst | Test via menu 4 after pairing."
+  ok_msg "Service started: $key | $gt_src -> $gt_dst | TCP $gt_port"
+  info_msg "After pairing, verify via menu 4. Logs: menu 7 > 7."
 )
-
-
-ot_diag() {
-  local row n
+gt_diag() {
+  local row dev
   build_tunnel_inventory && print_tunnel_inventory || return 1
-  ui_read "OpenVPN TCP row (00=back): " row || return 99
+  ui_read "TCP link row (00=back): " row || return 99
   [[ $row != 00 ]] || return 99
-  [[ $row =~ ^[1-9][0-9]{0,3}$ && ${INV_TYPE[row-1]:-} == ovtcp ]] || { err_msg "Select a TCP row"; return 1; }
-  n=${INV_ID[row-1]}
-  ip -s link show "ovtcp$n" || true
-  journalctl -u "gretun-tcp@$n.service" -n 25 --no-pager
+  [[ $row =~ ^[1-9][0-9]{0,3}$ ]] || return 1
+  dev=${INV_IFACE[row-1]:-}
+  gt_key "$dev" || { err_msg "Choose tinc, WSS or SSH"; return 1; }
+  ip -s link show "$dev" || true
+  journalctl -u "gretun-link@$dev.service" -n 25 --no-pager
 }
+
 # Shared tunnel inventory and selection
 declare -a INV_TYPE INV_ID INV_IFACE INV_LOCAL INV_TARGET INV_LOCAL_PUBLIC INV_REMOTE_PUBLIC INV_STATE INV_DESC
 build_tunnel_inventory() {
@@ -3335,29 +3466,17 @@ build_tunnel_inventory() {
     elif tunnel_iface_is_up "$ifc"; then state="active"; else state="inactive"; fi
     INV_TYPE+=("wireguard"); INV_ID+=("$id"); INV_IFACE+=("$ifc"); INV_LOCAL+=("$local_ip"); INV_TARGET+=("$target"); INV_LOCAL_PUBLIC+=("$local_pub"); INV_REMOTE_PUBLIC+=("$remote_pub"); INV_STATE+=("$state"); INV_DESC+=("$desc")
   done <<< "$ids"
-  local ot_local ot_peer ot_role ot_src ot_dst ot_port
-  ids=$(ot_ids) || return 1
-  for id in $ids; do
-    ot_read "$id" || return 1
+  local link gt_type gt_id gt_src gt_dst gt_local gt_peer gt_role gt_port gt_net gt_base gt_pkg
+  ids=$(gt_list) || return 1
+  for link in $ids; do
+    gt_read "$link" || return 1
     state=pending
-    if ! systemctl is-active --quiet "gretun-tcp@$id.service"; then state=inactive
-    elif tunnel_iface_is_up "ovtcp$id" && ip -4 -o addr show dev "ovtcp$id" | grep -Fq "inet $ot_src "; then state=active; fi
-    INV_TYPE+=(ovtcp); INV_ID+=("$id"); INV_IFACE+=("ovtcp$id")
-    INV_LOCAL+=("$ot_src"); INV_TARGET+=("$ot_dst")
-    INV_LOCAL_PUBLIC+=("$ot_local"); INV_REMOTE_PUBLIC+=("$ot_peer")
-    INV_STATE+=("$state"); INV_DESC+=("OpenVPN TCP")
-  done
-  local ep_src ep_dst ep_local ep_peer ep_role esp_rows data="" query_ok=1
-  esp_rows=$(esp_ids) || return 1
-  if [[ -n $esp_rows ]]; then
-    data=$(timeout 5 swanctl --list-sas 2>/dev/null) || query_ok=0
-  fi
-  for id in $esp_rows; do
-    esp_read "$id" || { err_msg "Invalid ESP metadata: $id"; return 1; }
-    if ! tunnel_iface_is_up "espgt$id"; then state=no-link
-    elif (( ! query_ok )); then state=sa-error
-    else state=$(esp_status "$id" "$data"); fi
-    INV_TYPE+=(espudp); INV_ID+=("$id"); INV_IFACE+=("espgt$id"); INV_LOCAL+=("$ep_src"); INV_TARGET+=("$ep_dst"); INV_LOCAL_PUBLIC+=("$ep_local"); INV_REMOTE_PUBLIC+=("$ep_peer"); INV_STATE+=("$state"); INV_DESC+=(ESP-in-UDP)
+    if ! systemctl is-active --quiet "gretun-link@$link.service"; then state=inactive
+    elif tunnel_iface_is_up "$link" && [[ $gt_type != tinc || -f /run/gtlink-$link.ready ]]; then state=active; fi
+    INV_TYPE+=("$gt_type"); INV_ID+=("$gt_id"); INV_IFACE+=("$link")
+    INV_LOCAL+=("$gt_src"); INV_TARGET+=("$gt_dst")
+    INV_LOCAL_PUBLIC+=("$gt_local"); INV_REMOTE_PUBLIC+=("$gt_peer")
+    INV_STATE+=("$state"); INV_DESC+=("$gt_type")
   done
   local vx_local vx_peer vx_role vx_port vx_src vx_dst vx_mtu vx_tag vx_q
   ids=$(vx_ids) || return 1
@@ -3417,8 +3536,9 @@ print_tunnel_inventory() {
     case ${INV_TYPE[i]} in
       gre) label=GRE; tint=$C_WHITE ;;
       greplus) label='GRE Plus'; tint=$C_BLUE ;;
-      ovtcp) label=TCP-OVPN; tint=$C_MAGENTA ;;
-      espudp) label=ESP-old; tint=$C_MAGENTA ;;
+      tinc) label=tinc; tint=$C_MAGENTA ;;
+      wstun) label=WSS; tint=$C_BLUE ;;
+      sshtun) label=SSH; tint=$C_GREEN ;;
       vxplus) label='VX Plus'; tint=$C_CYAN ;;
       wireguard) label=WireGuard; tint=$C_GREEN ;;
       *) label=${INV_TYPE[i]}; tint=$C_WHITE ;;
@@ -3459,9 +3579,8 @@ remove_inventory_item() {
   case "$type" in
     gre) gre_remove_one_tunnel "$id" ;;
     greplus) greplus_remove_one_tunnel "$id" ;;
-    ovtcp) ot_remove "$id" ;;
+    tinc|wstun|sshtun) gt_remove "$type$id" ;;
     vxplus) vx_remove "$id" ;;
-    espudp) esp_remove "$id" ;;
     wireguard) wg_remove_one_tunnel "$id" ;;
   esac
 }
@@ -3612,8 +3731,8 @@ menu_config_tunnel() (
     run_maintenance_action vx_config "$TUNNEL_ID"
     return $?
   fi
-  if [[ $SELECTED_TUNNEL_TYPE == ovtcp ]]; then
-    run_maintenance_action ot_config "$TUNNEL_ID"
+  if [[ $SELECTED_TUNNEL_TYPE =~ ^(tinc|wstun|sshtun)$ ]]; then
+    run_maintenance_action gt_config "$SELECTED_TUNNEL_TYPE" "$TUNNEL_ID"
     return $?
   fi
   local id="$TUNNEL_ID" type="$SELECTED_TUNNEL_TYPE" file digest choice policy edit_action=new
@@ -3667,7 +3786,7 @@ remove_tun() {
   if is_main_menu_token "$selected"; then return_main_msg; return 99; fi
   if [[ $selected == ALL ]]; then
     echo
-    echo -e "${C_RED}${C_BOLD}WARNING:${C_RESET} this will remove ALL managed GRE, GRE Plus, VXLAN Plus, OpenVPN TCP, WireGuard and any legacy tunnels."
+    echo -e "${C_RED}${C_BOLD}WARNING:${C_RESET} this will remove ALL managed GRE, GRE Plus, VXLAN Plus, WireGuard, tinc, WSS and SSH tunnels."
     if ! confirm_yes "Are you sure?"; then
       echo "Cancelled."
       return
@@ -3680,9 +3799,8 @@ remove_tun() {
     while IFS= read -r id; do [ -n "$id" ] || continue; greplus_remove_one_tunnel "$id" || return 1; done <<< "$ids"
     ids="$(gre_collect_ids || true)"
     while IFS= read -r id; do [ -n "$id" ] || continue; gre_remove_one_tunnel "$id" || return 1; done <<< "$ids"
-    for id in $(ot_ids); do ot_remove "$id" || return 1; done
+    for id in $(gt_list); do gt_remove "$id" || return 1; done
     for id in $(vx_ids); do vx_remove "$id" || return 1; done
-    for id in $(esp_ids); do esp_remove "$id" || return 1; done
     ok_msg "All tunnels removed."
     return
   fi
@@ -3703,7 +3821,7 @@ remove_tun() {
     return
   fi
   # Remove in dependency-safe order: WireGuard before its GRE transport.
-  for phase in wireguard greplus gre espudp ovtcp vxplus; do
+  for phase in wireguard greplus gre tinc wstun sshtun vxplus; do
     for idx in "${SELECTED_ROWS[@]}"; do
       i=$((idx - 1))
       if [ "${INV_TYPE[$i]}" = "$phase" ]; then
@@ -3941,7 +4059,7 @@ ping_inventory_item() {
     return 2
   fi
   bind="$dev"
-  if [[ ${INV_TYPE[i]} == espudp ]]; then
+  if [[ ${INV_TYPE[i]} =~ ^(tinc|wstun|sshtun)$ ]]; then
     route=$(ip -4 route get "$dst" from "$src" 2>/dev/null) || route=""
     if [[ " $route " != *" dev $dev "* ]]; then err_msg "Wrong route (see 7 > 7)"; return 1; fi
     bind="$src"
@@ -3974,7 +4092,7 @@ test_tunnels_menu() {
 reset_all_tunnels() {
   show_header "Reset all tunnels"
   build_tunnel_inventory && print_tunnel_inventory || return 1
-  echo "This will restart/recreate all saved normal GRE, GRE Plus, VXLAN Plus, OpenVPN TCP, WireGuard and any legacy tunnels from their saved configs."
+  echo "This will restart/recreate all saved normal GRE, GRE Plus, VXLAN Plus, WireGuard, tinc, WSS and SSH tunnels from their saved configs."
   echo "It will also re-enable their systemd services for boot."
   echo
   if ! confirm_yes "Continue with reset all tunnels?"; then
@@ -4053,14 +4171,11 @@ reset_all_tunnels() {
     fi
   done <<< "$ids"
   echo
-  for id in $(ot_ids); do
-    systemctl restart "gretun-tcp@$id.service" || failed=$((failed+1))
+  for id in $(gt_list); do
+    systemctl restart "gretun-link@$id.service" || failed=$((failed+1))
   done
   for id in $(vx_ids); do
     systemctl restart "gretun-vxplus@$id.service" || failed=$((failed+1))
-  done
-  for id in $(esp_ids); do
-    systemctl restart "gretun-esp@$id.service" || failed=$((failed+1))
   done
   build_tunnel_inventory && print_tunnel_inventory || return 1
   if [ "$failed" -gt 0 ]; then err_msg "Reset completed with $failed tunnel failure(s)."; return 1; fi
@@ -4084,9 +4199,8 @@ diagnostics_collect_current() {
       gre) svc="$(gre_service_name "$id")" ;;
       greplus) svc="$(greplus_service_name "$id")" ;;
       wireguard) svc="$(wg_service_name "$id")" ;;
-      ovtcp) svc="gretun-tcp@$id.service" ;;
+      tinc|wstun|sshtun) svc="gretun-link@$ifc.service" ;;
       vxplus) svc="gretun-vxplus@$id.service" ;;
-      espudp) svc="gretun-esp@$id.service" ;;
       *) svc="" ;;
     esac
     diagnostic_capture "$kind" "$id" "$ifc" "$svc" "$target" "manual diagnostic snapshot"
@@ -4177,7 +4291,7 @@ diagnostics_menu() {
     ui_option 4 "Capture current state"
     ui_option 5 "Export report to /root"
     ui_option 6 "Clear logs" "$C_RED"
-    ui_option 7 "OpenVPN TCP status and logs"
+    ui_option 7 "tinc / WSS / SSH status and logs"
     ui_option 00 "Back" "$C_DIM"
     echo
     ui_read "Choose diagnostics option [1-7/00]: " DIAG_CHOICE || return 99
@@ -4188,7 +4302,7 @@ diagnostics_menu() {
       4) diagnostics_collect_current; pause ;;
       5) diagnostics_export_report; pause ;;
       6) diagnostics_clear_logs; pause ;;
-      7) ui_action ot_diag ;;
+      7) ui_action gt_diag ;;
       00) return_main_msg; return 0 ;;
       *) err_msg "Invalid option"; sleep 1 ;;
     esac
@@ -5036,17 +5150,13 @@ fw_inventory() (
       fi
     done
   done
-  for id in $(ot_ids); do
-    ot_read "$id" || return 1
-    echo "ovtcp$id $ot_src $ot_dst $ot_local $ot_peer $ot_port $ot_role" >> "$dir/links" || return 1
+  for id in $(gt_list); do
+    gt_read "$id" || return 1
+    echo "$id $gt_src $gt_dst $gt_local $gt_peer $gt_port $gt_role" >> "$dir/links" || return 1
   done
   for id in $(vx_ids); do
     vx_read "$id" || return 1
     echo "vxplus$id $vx_src $vx_dst $vx_local $vx_peer $vx_port" >> "$dir/links" || return 1
-  done
-  for id in $(esp_ids); do
-    esp_read "$id" || return 1
-    echo "espgt$id $ep_src $ep_dst $ep_local $ep_peer" >> "$dir/links" || return 1
   done
   haproxy_export_entries > "$dir/ports" || return 1
 )
@@ -5122,7 +5232,7 @@ for p in sorted(ports,key=int):add(f'allow in proto tcp from {source} to any por
 peers={}
 for line in (work/'links').read_text().splitlines():
  iface,src,dst,*extra=line.split()
- if not re.fullmatch('(greplus|gre|wgtun|espgt|ovtcp|vxplus)[0-9]+',iface):stop('invalid interface')
+ if not re.fullmatch('(greplus|gre|wgtun|tinc|wstun|sshtun|vxplus)[0-9]+',iface):stop('invalid interface')
  src=ip(src);dst=ip(dst);peers[dst]=(iface,src)
  # Both addresses and the tunnel interface are mandatory. Put before private-network denies.
  add(f'allow out on {iface} from {src} to {dst}')
@@ -5131,15 +5241,10 @@ for line in (work/'links').read_text().splitlines():
   a,b,p=ip(extra[0]),ip(extra[1]),port(extra[2])
   add(f'allow in proto udp from {b} to {a} port {p}')
   add(f'allow out proto udp from {a} to {b} port {p}')
- elif iface.startswith('ovtcp'):
+ elif iface.startswith(('tinc','wstun','sshtun')):
   a,b,p=ip(extra[0]),ip(extra[1]),port(extra[2])
   if extra[3]=='2':add(f'allow in proto tcp from {b} to {a} port {p}')
   else:add(f'allow out proto tcp from {a} to {b} port {p}')
- elif iface.startswith('espgt'):
-  a,b=map(ip,extra)
-  for p in (500,4500):
-   add(f'allow in proto udp from {b} to {a} port {p}')
-   add(f'allow out proto udp from {a} to {b} port {p}')
  elif iface.startswith('gre'):
   a,b=map(ip,extra)
   add(f'allow in proto gre from {b} to {a}')
@@ -5365,16 +5470,10 @@ if [[ ${1:-} == --vx-start || ${1:-} == --vx-watch || ${1:-} == --vx-drop ]]; th
   esac
   exit $?
 fi
-if [[ ${1:-} == --tcp-fw ]]; then
+if [[ ${1:-} == --link-fw ]]; then
   ensure_root
-  ot_rules "${2:-}" || exit 1
+  gt_rules "${2:-}" || exit 1
   exit 0
-fi
-if [[ ${1:-} == --esp-up || ${1:-} == --esp-down ]]; then
-  ensure_root
-  validate_tunnel_id "${2:-}" || exit 1
-  if [[ $1 == --esp-up ]]; then esp_up "$2"; else esp_down "$2"; fi
-  exit $?
 fi
 if [[ ${1:-} == --firewall-preview || ${1:-} == --firewall-sync ]]; then
   ensure_root
@@ -5403,7 +5502,7 @@ if [[ ${1:-} == --check ]]; then
   for cmd in ip tc ping iptables iptables-restore flock python3 systemctl; do
     command -v "$cmd" >/dev/null || { err_msg "Missing $cmd"; rc=1; }
   done
-  for id in $(ot_ids); do (ot_read "$id") || { err_msg "Invalid ovtcp$id"; rc=1; }; done
+  for id in $(gt_list); do (gt_read "$id") || { err_msg "Invalid $id"; rc=1; }; done
   for id in $(vx_ids); do (vx_read "$id") || { err_msg "Invalid vxplus$id"; rc=1; }; done
   for folder in "$GRE_CONFIG_DIR" "$GREPLUS_CONFIG_DIR" "$WG_META_DIR"; do
     for file in "$folder"/tunnel-*.conf; do
